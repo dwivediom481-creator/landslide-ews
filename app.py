@@ -466,13 +466,24 @@ CSS = """
 @keyframes pulse {0%, 100% {box-shadow: 0 0 0 0 rgba(214, 32, 32, .45);} 50% {box-shadow: 0 0 0 14px rgba(214, 32, 32, 0);}}
 .stApp {background: linear-gradient(180deg, #e0f2fe 0%, #bae6fd 45%, #e0f2fe 100%); background-attachment: fixed;}
 [data-testid="stHeader"] {background: transparent;}
+.stApp, .stApp p, .stApp li, .stApp label, .stApp span, .stApp td, .stApp th {color: #1e3a8a;}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, [data-testid="stSidebar"] h2 {color: #6d28d9 !important;}
+.stApp b, .stApp strong {color: #5b21b6;}
+[data-testid="stMetricLabel"] p {color: #7c3aed !important; font-weight: 600;}
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] div {color: #1e3a8a !important;}
+[data-testid="stCaptionContainer"] p {color: #3b4a8f !important;}
+.stTabs button[data-baseweb="tab"] p {color: #1e3a8a; font-weight: 600;}
+.stTabs button[aria-selected="true"] p {color: #7c3aed !important;}
+[data-testid="stSidebar"] label p {color: #1e3a8a !important;}
 [data-testid="stSidebar"] {background: rgba(255, 255, 255, .72); backdrop-filter: blur(10px);
     border-right: 1px solid rgba(2, 132, 199, .15);}
 .block-container {padding-top: 2rem; animation: fadeUp .6s ease both;}
-.hero {background: linear-gradient(120deg, #075985 0%, #0284c7 55%, #38bdf8 100%); color: #fff; border-radius: 22px;
+.hero {background: linear-gradient(120deg, #1e3a8a 0%, #6d28d9 55%, #38bdf8 100%); color: #fff; border-radius: 22px;
     padding: 26px 32px; box-shadow: 0 12px 30px rgba(3, 105, 161, .28); margin-bottom: 18px; animation: fadeUp .5s ease both;}
-.hero h1 {color: #fff; font-size: 2.1rem; margin: 0; padding: 0;}
-.hero p {margin: 6px 0 0; opacity: .92; font-size: 1.02rem;}
+.hero h1, .hero h1 *, .hero p {color: #fff !important;}
+.hero h1 {font-size: 2.1rem; margin: 0; padding: 0;}
+.hero p {margin: 6px 0 0; opacity: .92; font-size: 1.02rem; color: #fff !important;}
+.level, .level div, .level * {color: #fff !important;}
 .card {background: rgba(255, 255, 255, .82); border-radius: 18px; padding: 18px 22px; margin-bottom: 14px;
     box-shadow: 0 6px 18px rgba(14, 116, 144, .12); animation: fadeUp .55s ease both;}
 .level {border-radius: 20px; padding: 24px 26px; color: #fff; box-shadow: 0 10px 26px rgba(0, 0, 0, .15);
@@ -487,8 +498,7 @@ CSS = """
 .stTabs button[data-baseweb="tab"] {border-radius: 10px; padding: 6px 16px !important; background: rgba(255, 255, 255, .6);
     transition: background .25s ease, color .25s ease;}
 .stTabs button[data-baseweb="tab"]:hover {background: rgba(255, 255, 255, .95);}
-.stTabs button[aria-selected="true"] {background: #0284c7 !important;}
-.stTabs button[aria-selected="true"] p {color: #fff !important;}
+.stTabs button[aria-selected="true"] {background: #ede9fe !important;}
 .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {display: none;}
 .stButton button, .stLinkButton a {border-radius: 12px; transition: transform .2s ease, box-shadow .2s ease;}
 .stButton button:hover, .stLinkButton a:hover {transform: translateY(-2px); box-shadow: 0 8px 18px rgba(2, 132, 199, .3);}
@@ -500,7 +510,8 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 def chart_style(c):
     return c.properties(background="transparent").configure_view(strokeWidth=0).configure_axis(
-        gridColor="#cfe8f7", labelColor="#0c4a6e", titleColor="#0c4a6e")
+        gridColor="#cfe8f7", labelColor="#1e3a8a", titleColor="#6d28d9").configure_title(color="#6d28d9").configure_legend(
+        labelColor="#1e3a8a", titleColor="#6d28d9")
 
 
 # ============================================================== app
