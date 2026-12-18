@@ -34,7 +34,7 @@ FORECAST = "https://api.open-meteo.com/v1/forecast"
 GEOCODE = "https://geocoding-api.open-meteo.com/v1/search"
 TILE = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/11/{x}/{y}.png"
 TZ = "Asia/Kolkata"
-TRAIN_UNTIL = pd.Timestamp("2020-12-31")   # train on events up to 2020, test on 2021-2025
+TRAIN_UNTIL = pd.Timestamp("2020-12-31")   # test split only; the final models use every year
 
 LEVELS = ["Green", "Yellow", "Orange", "Red"]
 COLORS = {"Green": "#2e9e44", "Yellow": "#e6b800", "Orange": "#f07c00", "Red": "#d62020"}
@@ -263,19 +263,49 @@ def terrain(lats, lons):
 
 
 # ============================================================== training (first run only)
+def fit_rain(t):
+    """Logistic model on rain features. Cut-offs are set so few normal monsoon days get flagged."""
+    make = lambda: make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=3000))
+    p_cv = np.zeros(len(t))
+    for yr in t.year.unique():
+        m = (t.year == yr).values
+        if t.label[~m].sum():
+            p_cv[m] = make().fit(logx(t[~m]), t.label[~m]).predict_proba(logx(t[m]))[:, 1]
+    model = make().fit(logx(t), t.label)
+    pos = p_cv[t.label.values == 1]
+    neg = p_cv[(t.label.values == 0) & t.index.month.isin([6, 7, 8, 9])]
+    cut = [float(np.quantile(neg, q)) for q in (0.85, 0.95, 0.99)]      # 15 % / 5 % / 1 % of monsoon days
+    return model, cut, dict(cv_auc=float(roc_auc_score(t.label, p_cv)),
+                            caught={l: float((pos >= c).mean() * 100) for l, c in zip(LEVELS[1:], cut)},
+                            flagged={l: float((neg >= c).mean() * 100) for l, c in zip(LEVELS[1:], cut)})
+
+
+def fit_susc(X, y):
+    cands = {"Random Forest": lambda: RandomForestClassifier(300, min_samples_leaf=3, class_weight="balanced", random_state=0),
+             "Logistic Regression": lambda: make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))}
+    aucs = {}
+    for name, mk in cands.items():
+        p = np.zeros(len(y))
+        for a, b in StratifiedKFold(5, shuffle=True, random_state=0).split(X, y):
+            p[b] = mk().fit(X[a], y[a]).predict_proba(X[b])[:, 1]
+        aucs[name] = float(roc_auc_score(y, p))
+    best = max(aucs, key=aucs.get)
+    model = cands[best]().fit(X, y)
+    p_rnd = model.predict_proba(X[y == 0])[:, 1]
+    return model, [float(np.quantile(p_rnd, 0.6)), float(np.quantile(p_rnd, 0.85))], best, aucs
+
+
 def train(log, bar):
     ev = landslides()
-    log(f"{len(ev)} dated landslides in Maharashtra, {ev.date.min():%Y}-{ev.date.max():%Y} ({(ev.date <= TRAIN_UNTIL).sum()} used for training, "
-        f"{(ev.date > TRAIN_UNTIL).sum()} kept for testing)")
+    log(f"{len(ev)} dated landslides in Maharashtra, {ev.date.min():%Y} to {ev.date.max():%Y}")
 
-    # --- rain trigger model: landslide days vs other monsoon days at the same places
+    # rainfall around every landslide: that day is a positive, other days of that season are negatives
     ev["cell"] = list(zip((ev.lat / 0.25).round() * 0.25, (ev.lon / 0.25).round() * 0.25))
     groups = list(ev.groupby(["cell", ev.date.dt.year]))
     rows = []
     for i, ((cell, yr), g) in enumerate(groups):
         bar.progress((i + 1) / len(groups), text=f"Rainfall around past landslides {i + 1}/{len(groups)}")
-        rain = rain_archive(cell[0], cell[1], f"{yr}-03-01", f"{yr}-11-30")
-        f = rain_features(rain)
+        f = rain_features(rain_archive(cell[0], cell[1], f"{yr}-03-01", f"{yr}-11-30"))
         f = f[f.index >= f"{yr}-04-01"].copy()
         f["label"], f["year"] = 0, yr
         for d in g.date:
@@ -285,27 +315,9 @@ def train(log, bar):
         rows.append(f)
     t = pd.concat(rows)
     t = t[t.label >= 0]
-    tr, te = t[t.index <= TRAIN_UNTIL], t[t.index > TRAIN_UNTIL]
-    make = lambda: make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=3000))
-    p_cv = np.zeros(len(tr))
-    for yr in tr.year.unique():
-        m = (tr.year == yr).values
-        p_cv[m] = make().fit(logx(tr[~m]), tr.label[~m]).predict_proba(logx(tr[m]))[:, 1]
-    rain_model = make().fit(logx(tr), tr.label)
-    pos, neg = p_cv[tr.label.values == 1], p_cv[tr.label.values == 0]
-    rain_cut = [float(np.quantile(pos, q)) for q in (0.10, 0.25, 0.50)]     # Yellow / Orange / Red
-    evd = tr[tr.label == 1]
-    x, y = np.log10(evd.D.clip(lower=1)), np.log10(evd.E.clip(lower=1))
-    g, b = np.polyfit(x, y, 1)
-    mu, sd = stats.norm.fit(y - (g * x + b))
-    info = dict(n_train=int(tr.label.sum()), n_days=len(tr), cv_auc=roc_auc_score(tr.label, p_cv),
-                test_auc=roc_auc_score(te.label, rain_model.predict_proba(logx(te))[:, 1]) if te.label.sum() else None,
-                flagged={l: float((neg >= c).mean() * 100) for l, c in zip(LEVELS[1:], rain_cut)},
-                ed=(10 ** (b + stats.norm.ppf(0.05, mu, sd)), g))
-    log(f"Rain trigger model: AUC {info['cv_auc']:.2f} (leave-one-year-out), {info['test_auc'] or 0:.2f} on 2021-2025 landslides")
 
-    # --- susceptibility: terrain at landslide places vs random places in Maharashtra
-    bar.progress(0.0, text="Terrain (elevation tiles) for landslide and random places ...")
+    # terrain for well-located landslides and 400 random places
+    bar.progress(0.0, text="Terrain for landslide and random places ...")
     rng = np.random.default_rng(1)
     rnd = []
     while len(rnd) < 400:
@@ -313,33 +325,39 @@ def train(log, bar):
         if in_mh(la, lo):
             rnd.append((la, lo))
     rnd = np.array(rnd)
-    old = ev[(ev.date <= TRAIN_UNTIL) & ~ev.accuracy.isin(["10 km", "10km", "25km", "50km", "unknown"])]
-    X = terrain(np.r_[old.lat, rnd[:, 0]], np.r_[old.lon, rnd[:, 1]])[TERR_F].values
-    yy = np.r_[np.ones(len(old)), np.zeros(len(rnd))]
-    cands = {"Random Forest": lambda: RandomForestClassifier(300, min_samples_leaf=3, class_weight="balanced", random_state=0),
-             "Logistic Regression": lambda: make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))}
-    aucs = {}
-    for name, mk in cands.items():
-        p = np.zeros(len(yy))
-        for a, bb in StratifiedKFold(5, shuffle=True, random_state=0).split(X, yy):
-            p[bb] = mk().fit(X[a], yy[a]).predict_proba(X[bb])[:, 1]
-        aucs[name] = roc_auc_score(yy, p)
-    best = max(aucs, key=aucs.get)
-    susc_model = cands[best]().fit(X, yy)
-    p_rnd = susc_model.predict_proba(X[yy == 0])[:, 1]
-    susc_cut = [float(np.quantile(p_rnd, 0.6)), float(np.quantile(p_rnd, 0.85))]
-    info["susc"] = (best, aucs)
-    log(f"Susceptibility: {best} chosen, AUC " + ", ".join(f"{k} {v:.2f}" for k, v in aucs.items()))
-    M = dict(rain_model=rain_model, rain_cut=rain_cut, susc_model=susc_model, susc_cut=susc_cut, info=info)
+    good = ev[~ev.accuracy.isin(["10 km", "10km", "25km", "50km", "unknown"])]
+    X = terrain(np.r_[good.lat, rnd[:, 0]], np.r_[good.lon, rnd[:, 1]])[TERR_F].values
+    y = np.r_[np.ones(len(good)), np.zeros(len(rnd))]
+    old = np.r_[(good.date <= TRAIN_UNTIL).values, np.ones(len(rnd), bool)]
 
-    # --- back-test on landslides after 2020 (never seen in training)
+    # 1) honest test: models that only saw landslides up to 2020, checked on 2021-2025
+    tr, te = t[t.index <= TRAIN_UNTIL], t[t.index > TRAIN_UNTIL]
+    rm, rc, rinfo = fit_rain(tr)
+    sm, sc, _, _ = fit_susc(X[old], y[old])
+    M_test = dict(rain_model=rm, rain_cut=rc, susc_model=sm, susc_cut=sc, info=dict(ed=(1, 1)))
+    test_auc = float(roc_auc_score(te.label, rm.predict_proba(logx(te))[:, 1])) if te.label.sum() else None
     bt = []
     for e in ev[ev.date > TRAIN_UNTIL].itertuples():
-        df, s = replay(M, e.lat, e.lon, e.date, before=5, after=0)
+        df, _ = replay(M_test, e.lat, e.lon, e.date, before=5, after=0)
         lv = lambda k: LEVELS[int(df.level_idx.get(e.date - pd.Timedelta(days=k), 0))]
         bt.append({"date": f"{e.date:%d %b %Y}", "place": e.place, "3 days before": lv(3), "2 days before": lv(2),
                    "1 day before": lv(1), "on the day": lv(0), "3-day rain (mm)": round(df.r3.get(e.date, np.nan))})
-    M["backtest"] = pd.DataFrame(bt)
+    log(f"Test on 2021-2025 landslides (model trained up to 2020): AUC {test_auc:.2f}")
+
+    # 2) final models used by the app: trained on ALL landslides 2005-2025
+    rain_model, rain_cut, info = fit_rain(t)
+    susc_model, susc_cut, best, aucs = fit_susc(X, y)
+    evd = t[t.label == 1]
+    lx, ly = np.log10(evd.D.clip(lower=1)), np.log10(evd.E.clip(lower=1))
+    g, b = np.polyfit(lx, ly, 1)
+    mu, sd = stats.norm.fit(ly - (g * lx + b))
+    info.update(n_train=int(t.label.sum()), n_days=len(t), test_auc=test_auc, test_cv_auc=rinfo["cv_auc"],
+                susc=(best, aucs), ed=(10 ** (b + stats.norm.ppf(0.05, mu, sd)), g),
+                years=f"{ev.date.min():%Y}-{ev.date.max():%Y}")
+    log(f"Final rain model on all years: AUC {info['cv_auc']:.2f} (leave-one-year-out). "
+        f"Susceptibility: {best}, AUC {aucs[best]:.2f}")
+    M = dict(rain_model=rain_model, rain_cut=rain_cut, susc_model=susc_model, susc_cut=susc_cut, info=info,
+             backtest=pd.DataFrame(bt), version=3)
     joblib.dump(M, MODEL_FILE)
     return M
 
@@ -415,12 +433,85 @@ def rain_ml(lat, lon, recent):
     return nxt7, float(X.normal.iloc[-1]), skill, curve, monthly
 
 
+@st.cache_data(ttl=3 * 3600, show_spinner=False)
+def state_risk(_M, step=0.4):
+    """Today's level on a ~45 km grid over Maharashtra (one Open-Meteo request for all points)."""
+    pts = [(la, lo) for la in np.arange(15.8, 22.1, step) for lo in np.arange(72.8, 80.9, step) if in_mh(la, lo)]
+    lats, lons = [round(p[0], 2) for p in pts], [round(p[1], 2) for p in pts]
+    js = fetch(FORECAST, dict(latitude=",".join(map(str, lats)), longitude=",".join(map(str, lons)), past_days=31,
+                              forecast_days=3, daily="precipitation_sum", timezone=TZ),
+               max_age=3 * 3600, weight=len(pts) * 34 / 14)
+    js = js if isinstance(js, list) else [js]
+    terr = terrain(lats, lons)
+    s_lvl = np.digitize(_M["susc_model"].predict_proba(terr[TERR_F].values)[:, 1], _M["susc_cut"])
+    today = pd.Timestamp(date.today())
+    rows = []
+    for k, d in enumerate(js):
+        rain = pd.Series(d["daily"]["precipitation_sum"], index=pd.to_datetime(d["daily"]["time"]), dtype=float).fillna(0)
+        f = rain_features(rain)
+        p = _M["rain_model"].predict_proba(logx(f))[:, 1]
+        r_lvl = np.digitize(p, _M["rain_cut"])
+        lvl = np.clip(r_lvl + s_lvl[k] - 2, 0, 3)[f.index >= today]
+        rows.append(dict(lat=lats[k], lon=lons[k], level_idx=int(lvl.max()), rain_3d=float(rain[rain.index >= today].sum()),
+                         district=district_of(lats[k], lons[k])))
+    out = pd.DataFrame(rows)
+    out["level"] = out.level_idx.map(dict(enumerate(LEVELS)))
+    return out
+
+
+# ============================================================== look and feel
+CSS = """
+<style>
+@keyframes fadeUp {from {opacity: 0; transform: translateY(14px);} to {opacity: 1; transform: none;}}
+@keyframes pulse {0%, 100% {box-shadow: 0 0 0 0 rgba(214, 32, 32, .45);} 50% {box-shadow: 0 0 0 14px rgba(214, 32, 32, 0);}}
+.stApp {background: linear-gradient(180deg, #e0f2fe 0%, #bae6fd 45%, #e0f2fe 100%); background-attachment: fixed;}
+[data-testid="stHeader"] {background: transparent;}
+[data-testid="stSidebar"] {background: rgba(255, 255, 255, .72); backdrop-filter: blur(10px);
+    border-right: 1px solid rgba(2, 132, 199, .15);}
+.block-container {padding-top: 2rem; animation: fadeUp .6s ease both;}
+.hero {background: linear-gradient(120deg, #075985 0%, #0284c7 55%, #38bdf8 100%); color: #fff; border-radius: 22px;
+    padding: 26px 32px; box-shadow: 0 12px 30px rgba(3, 105, 161, .28); margin-bottom: 18px; animation: fadeUp .5s ease both;}
+.hero h1 {color: #fff; font-size: 2.1rem; margin: 0; padding: 0;}
+.hero p {margin: 6px 0 0; opacity: .92; font-size: 1.02rem;}
+.card {background: rgba(255, 255, 255, .82); border-radius: 18px; padding: 18px 22px; margin-bottom: 14px;
+    box-shadow: 0 6px 18px rgba(14, 116, 144, .12); animation: fadeUp .55s ease both;}
+.level {border-radius: 20px; padding: 24px 26px; color: #fff; box-shadow: 0 10px 26px rgba(0, 0, 0, .15);
+    transition: transform .3s ease; animation: fadeUp .5s ease both;}
+.level:hover {transform: scale(1.015);}
+.level.Red {animation: fadeUp .5s ease both, pulse 2s ease-in-out infinite;}
+.level .big {font-size: 46px; font-weight: 800; line-height: 1.1; margin: 4px 0;}
+[data-testid="stMetric"] {background: rgba(255, 255, 255, .8); border-radius: 16px; padding: 12px 16px;
+    box-shadow: 0 4px 14px rgba(14, 116, 144, .12); transition: transform .25s ease, box-shadow .25s ease;}
+[data-testid="stMetric"]:hover {transform: translateY(-3px); box-shadow: 0 10px 24px rgba(14, 116, 144, .22);}
+.stTabs [data-baseweb="tab-list"] {gap: 6px;}
+.stTabs button[data-baseweb="tab"] {border-radius: 10px; padding: 6px 16px !important; background: rgba(255, 255, 255, .6);
+    transition: background .25s ease, color .25s ease;}
+.stTabs button[data-baseweb="tab"]:hover {background: rgba(255, 255, 255, .95);}
+.stTabs button[aria-selected="true"] {background: #0284c7 !important;}
+.stTabs button[aria-selected="true"] p {color: #fff !important;}
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {display: none;}
+.stButton button, .stLinkButton a {border-radius: 12px; transition: transform .2s ease, box-shadow .2s ease;}
+.stButton button:hover, .stLinkButton a:hover {transform: translateY(-2px); box-shadow: 0 8px 18px rgba(2, 132, 199, .3);}
+[data-testid="stDataFrame"], [data-testid="stVegaLiteChart"], iframe {border-radius: 14px; overflow: hidden;}
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)
+
+
+def chart_style(c):
+    return c.properties(background="transparent").configure_view(strokeWidth=0).configure_axis(
+        gridColor="#cfe8f7", labelColor="#0c4a6e", titleColor="#0c4a6e")
+
+
 # ============================================================== app
-st.title("⛰️ Maharashtra Landslide Early Warning")
+st.markdown("<div class='hero'><h1>⛰️ Maharashtra Landslide Early Warning</h1>"
+            "<p>Live rainfall + 16-day forecast + terrain, with models learned from past Maharashtra landslides</p></div>",
+            unsafe_allow_html=True)
 
 if not MODEL_FILE.exists():
-    st.info("First run: training on real data (NASA landslide catalogue, ERA5 rainfall, terrain). "
-            "This downloads free data and takes about 5-10 minutes. It happens only once.")
+    st.markdown("<div class='card'><b>First run.</b> The models are trained from real data: NASA landslide catalogue "
+                "and news reports (2005-2025), ERA5 rainfall and terrain. This takes about 5 minutes, once.</div>",
+                unsafe_allow_html=True)
     if st.button("Start training", type="primary"):
         bar = st.progress(0.0)
         with st.status("Training ...", expanded=True) as box:
@@ -431,6 +522,9 @@ if not MODEL_FILE.exists():
     st.stop()
 
 M = joblib.load(MODEL_FILE)
+if M.get("version") != 3:          # models from an older version of the app: train again
+    MODEL_FILE.unlink()
+    st.rerun()
 if "loc" not in st.session_state:
     st.session_state.loc = dict(name="Irshalwadi, Khalapur (Raigad)", lat=18.93, lon=73.225)
 
@@ -475,9 +569,12 @@ with st.sidebar:
             st.session_state.loc = dict(name=ex.split(" - ")[0], lat=la, lon=lo)
         else:
             replay_day = str(st.date_input("Date", date(2023, 7, 19), min_value=date(1995, 1, 1), max_value=date.today()))
+    st.divider()
+    st.caption(f"Models trained on {M['info']['n_train']} landslides, {M['info'].get('years', '')}. "
+               f"Rain data: ERA5 + Open-Meteo forecast, updated every 3 hours.")
 
 loc = st.session_state.loc
-st.caption(f"**{loc['name']}** · {district_of(loc['lat'], loc['lon'])} district · {loc['lat']:.4f}, {loc['lon']:.4f}"
+st.caption(f"📍 **{loc['name']}** · {district_of(loc['lat'], loc['lon'])} district · {loc['lat']:.4f}, {loc['lon']:.4f}"
            + (f" · replay of **{pd.Timestamp(replay_day):%d %b %Y}**" if replay_day else ""))
 
 try:
@@ -496,30 +593,34 @@ with t1:
     worst = ahead.loc[ahead.level_idx.idxmax()]
     c1, c2 = st.columns([1, 1.3])
     with c1:
-        st.markdown(f"<div style='background:{COLORS[now.level]};color:white;padding:22px;border-radius:14px'>"
-                    f"<div>Today · {today:%d %b %Y}</div><div style='font-size:44px;font-weight:700'>{now.level}</div>"
+        st.markdown(f"<div class='level {now.level}' style='background:linear-gradient(135deg,{COLORS[now.level]},"
+                    f"{COLORS[now.level]}cc)'><div>Today · {today:%d %b %Y}</div><div class='big'>{now.level}</div>"
                     f"<div>{ACTIONS[now.level]}</div></div>", unsafe_allow_html=True)
-        st.markdown("**Why**\n" + "\n".join(f"- {r}" for r in reasons(now, s)) + ("\n- ground movement reported" if movement else ""))
+        why = "".join(f"<li>{r}</li>" for r in reasons(now, s)) + ("<li>ground movement reported</li>" if movement else "")
+        st.markdown(f"<div class='card' style='margin-top:14px'><b>Why</b><ul style='margin:6px 0 0'>{why}</ul></div>",
+                    unsafe_allow_html=True)
     with c2:
         a, b, c, d = st.columns(4)
-        a.metric("Rain last 3 days", f"{now.r3:.0f} mm")
-        b.metric("Rain last 30 days", f"{now.r30:.0f} mm")
+        a.metric("Last 3 days", f"{now.r3:.0f} mm")
+        b.metric("Last 30 days", f"{now.r30:.0f} mm")
         c.metric("Next 3 days", f"{df[df.index > today].head(3).rain_mm.sum():.0f} mm")
         d.metric("Susceptibility", SUSC[int(s.level)].title())
         a, b, c = st.columns(3)
         a.metric("Elevation", f"{s.elevation:.0f} m")
         b.metric("Average slope (±1 km)", f"{s.slope_mean:.0f}°")
         c.metric("Relief (±1 km)", f"{s.relief:.0f} m")
-        st.markdown(f"**Highest level in next 3 days: <span style='color:{COLORS[worst.level]}'>{worst.level}</span> "
-                    f"({worst.name:%d %b})**", unsafe_allow_html=True)
+        st.markdown(f"<div class='card'><b>Highest level in the next 3 days: "
+                    f"<span style='color:{COLORS[worst.level]}'>{worst.level}</span></b> ({worst.name:%a %d %b})</div>",
+                    unsafe_allow_html=True)
     show = df[df.index >= today - pd.Timedelta(days=21)].reset_index(names="date")
     show["part"] = np.where(show.date > today, "forecast", "observed")
-    chart = alt.Chart(show).mark_bar().encode(
+    chart = alt.Chart(show).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
         x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Daily rain (mm)"),
         color=alt.Color("level:N", scale=alt.Scale(domain=LEVELS, range=list(COLORS.values()))),
         opacity=alt.condition(alt.datum.part == "forecast", alt.value(0.5), alt.value(1)),
         tooltip=["date:T", "rain_mm:Q", "level:N", alt.Tooltip("p_trigger:Q", format=".0%")])
-    st.altair_chart(chart.properties(height=250, title="Last 3 weeks and coming days (faded = forecast)"), width="stretch")
+    st.altair_chart(chart_style(chart.properties(height=260, title="Last 3 weeks and coming days (faded = forecast)")),
+                    width="stretch")
     if worst.level_idx >= 2:
         text = (f"LANDSLIDE {worst.level.upper()} ALERT - {loc['name']} - {worst.name:%d %b %Y}\n"
                 f"Reason: {'; '.join(reasons(worst, s))}.\nWhat to do: {ACTIONS[worst.level]}")
@@ -534,60 +635,97 @@ with t2:
         st.info("Rainfall forecast is for today; switch off replay to see it.")
     else:
         fc = df[df.index > pd.Timestamp(date.today())].reset_index(names="date")
-        st.subheader("Next 16 days - weather model forecast (Open-Meteo)")
-        st.altair_chart(alt.Chart(fc).mark_bar(color="#3b7dd8").encode(
-            x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Rain (mm)"),
-            tooltip=["date:T", "rain_mm:Q", "chance:Q"]).properties(height=220), width="stretch")
-        st.caption(f"Next 7 days: **{fc.head(7).rain_mm.sum():.0f} mm** · next 16 days: **{fc.rain_mm.sum():.0f} mm**")
+        st.subheader("Next 16 days - weather model forecast")
+        st.altair_chart(chart_style(alt.Chart(fc).mark_bar(color="#0284c7", cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+                        .encode(x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Rain (mm)"),
+                                tooltip=["date:T", "rain_mm:Q", "chance:Q"]).properties(height=230)), width="stretch")
+        a, b = st.columns(2)
+        a.metric("Forecast, next 7 days", f"{fc.head(7).rain_mm.sum():.0f} mm")
+        b.metric("Forecast, next 16 days", f"{fc.rain_mm.sum():.0f} mm")
         st.subheader("Prediction from past data (machine learning)")
-        if st.button("Train rainfall model for this place (15 years of data)", type="primary"):
-            with st.spinner("Downloading 15 years of rain and training ..."):
+        if st.button("Train rainfall model for this place (2010 to last week)", type="primary"):
+            with st.spinner("Downloading rain history and training ..."):
                 nxt7, normal, skill, curve, monthly = get_rain_ml(loc["lat"], loc["lon"], df[["rain_mm"]])
             a, b = st.columns(2)
             a.metric("Predicted rain, next 7 days", f"{nxt7:.0f} mm", f"{nxt7 - normal:+.0f} mm vs normal")
             b.metric("Normal for this week", f"{normal:.0f} mm")
-            st.markdown(f"Tested on 2022-now (never seen in training): average error **{skill['mae']:.0f} mm** per week "
-                        f"vs **{skill['mae_normal']:.0f} mm** for the normal guess "
-                        f"(**{(1 - skill['mae'] / skill['mae_normal']) * 100:.0f}% better**).")
+            st.markdown(f"<div class='card'>Tested on 2022 to now (never seen in training): average error "
+                        f"<b>{skill['mae']:.0f} mm</b> per week vs <b>{skill['mae_normal']:.0f} mm</b> for the normal "
+                        f"guess, <b>{(1 - skill['mae'] / skill['mae_normal']) * 100:.0f}% better</b>.</div>",
+                        unsafe_allow_html=True)
             cv = curve.tail(400).reset_index(names="date").melt("date", var_name="series", value_name="mm")
-            st.altair_chart(alt.Chart(cv).mark_line().encode(x=alt.X("date:T", title=None), y="mm:Q", color="series:N")
-                            .properties(height=250, title="Actual vs predicted next-7-day rain"), width="stretch")
+            st.altair_chart(chart_style(alt.Chart(cv).mark_line().encode(
+                x=alt.X("date:T", title=None), y=alt.Y("mm:Q", title="Next-7-day rain (mm)"),
+                color=alt.Color("series:N", scale=alt.Scale(range=["#64748b", "#0284c7", "#f97316"])))
+                .properties(height=250, title="Actual vs predicted next-7-day rain")), width="stretch")
             monthly.columns = [pd.Timestamp(2000, m, 1).strftime("%b") for m in monthly.columns]
             monthly.index = monthly.index.astype(str)
             st.dataframe(monthly.round(0), width="stretch")
 
 with t3:
-    m = folium.Map(location=[19.0, 76.5], zoom_start=6)
-    folium.GeoJson(districts(), style_function=lambda f: dict(color="#555", weight=1, fillOpacity=0),
+    from folium.plugins import HeatMap
+    layer = st.radio("Heat map", ["Today's landslide risk (whole state)", "Where past landslides happened"],
+                     horizontal=True)
+    m = folium.Map(location=[18.9, 76.2], zoom_start=6, tiles="CartoDB positron")
+    folium.GeoJson(districts(), name="Districts",
+                   style_function=lambda f: dict(color="#0369a1", weight=0.8, fillOpacity=0),
                    tooltip=folium.GeoJsonTooltip(["district"])).add_to(m)
-    for e in landslides().itertuples():
-        folium.CircleMarker([e.lat, e.lon], radius=4, color="#8b0000", fill=True,
-                            tooltip=f"{e.date:%d %b %Y} - {e.place}").add_to(m)
-    folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"]).add_to(m)
-    st.caption("Red dots = past landslides. Click anywhere in Maharashtra to check that place.")
-    res = st_folium(m, height=550, use_container_width=True, returned_objects=["last_clicked"], key="map")
+    grid = None
+    if layer.startswith("Today"):
+        try:
+            with st.spinner("Checking ~180 places across Maharashtra (first time ~30 s) ..."):
+                grid = state_risk(M)
+            HeatMap([[r.lat, r.lon, 0.15 + r.level_idx / 3] for r in grid.itertuples()], name="Risk today",
+                    radius=38, blur=30, min_opacity=0.35, max_zoom=8,
+                    gradient={0.2: "#2e9e44", 0.45: "#e6b800", 0.7: "#f07c00", 1.0: "#d62020"}).add_to(m)
+        except Exception as e:
+            st.error(f"Could not build the risk map: {e}")
+    else:
+        ls = landslides()
+        HeatMap(ls[["lat", "lon"]].values.tolist(), name="Past landslides", radius=22, blur=18, min_opacity=0.3,
+                gradient={0.2: "#38bdf8", 0.5: "#f59e0b", 0.8: "#ef4444", 1.0: "#7f1d1d"}).add_to(m)
+        for e in ls.itertuples():
+            folium.CircleMarker([e.lat, e.lon], radius=3, color="#7f1d1d", fill=True, weight=1,
+                                tooltip=f"{e.date:%d %b %Y} - {e.place}").add_to(m)
+    folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"],
+                  icon=folium.Icon(color="blue", icon="map-marker", prefix="fa")).add_to(m)
+    st.caption("Click anywhere in Maharashtra to check that place.")
+    res = st_folium(m, height=560, use_container_width=True, returned_objects=["last_clicked"], key="map")
     click = (res or {}).get("last_clicked")
     if click and click != st.session_state.get("last_click"):
         st.session_state.last_click = click
         if in_mh(click["lat"], click["lng"]):
             st.session_state.loc = dict(name=f"Map point {click['lat']:.3f}, {click['lng']:.3f}", lat=click["lat"], lon=click["lng"])
             st.rerun()
+    if grid is not None:
+        top = (grid.groupby("district").agg(level_idx=("level_idx", "max"), rain=("rain_3d", "max"))
+               .sort_values(["level_idx", "rain"], ascending=False).head(10).reset_index())
+        top["level"] = top.level_idx.map(dict(enumerate(LEVELS)))
+        st.markdown("**Districts with the highest level in the next 3 days**")
+        st.dataframe(top[["district", "level", "rain"]].rename(columns={"rain": "max rain next 3 days (mm)"}).round(0)
+                     .style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else "",
+                                subset=["level"]), hide_index=True, width="stretch")
 
 with t4:
     info = M["info"]
     a, b, c = st.columns(3)
-    a.metric("Rain model AUC (leave-one-year-out)", f"{info['cv_auc']:.2f}")
-    b.metric("Rain model AUC on 2021-2025 landslides", f"{info['test_auc']:.2f}" if info["test_auc"] else "-")
+    a.metric("Rain model AUC, all years (leave-one-year-out)", f"{info['cv_auc']:.2f}")
+    b.metric("Test on 2021-2025 (model trained up to 2020)", f"{info['test_auc']:.2f}" if info["test_auc"] else "-")
     c.metric(f"Susceptibility AUC ({info['susc'][0]})", f"{info['susc'][1][info['susc'][0]]:.2f}")
-    st.markdown(f"Trained on **{info['n_train']}** landslide days and **{info['n_days']:,}** normal days. "
-                "Normal monsoon days that still get flagged: "
-                + ", ".join(f"{k} {v:.0f}%" for k, v in info["flagged"].items())
-                + f". Rainfall threshold: **E = {info['ed'][0]:.0f} × D^{info['ed'][1]:.2f}**.")
-    st.subheader("Landslides 2021-2025 (not used in training)")
+    rows = "".join(f"<tr><td><b style='color:{COLORS[l]}'>{l}</b></td><td>{info['caught'][l]:.0f}%</td>"
+                   f"<td>{info['flagged'][l]:.0f}%</td></tr>" for l in LEVELS[1:])
+    st.markdown(f"<div class='card'>Final models use <b>all {info['n_train']} landslide days ({info.get('years', '')})</b> "
+                f"and {info['n_days']:,} normal days. Rain levels are set so few normal monsoon days are flagged:"
+                f"<table style='margin-top:8px;width:100%'><tr><th>Rain level</th><th>Past landslide days caught</th>"
+                f"<th>Normal monsoon days flagged</th></tr>{rows}</table>"
+                f"<div style='margin-top:8px'>Rainfall threshold (5%): <b>E = {info['ed'][0]:.0f} × D^{info['ed'][1]:.2f}</b></div></div>",
+                unsafe_allow_html=True)
+    st.subheader("Landslides 2021-2025: what a model trained only up to 2020 would have said")
     st.dataframe(M["backtest"].style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else ""),
                  hide_index=True, width="stretch")
     st.subheader("All past landslides")
     st.dataframe(landslides().sort_values("date", ascending=False), hide_index=True, width="stretch", height=300)
     if st.button("Retrain models"):
         MODEL_FILE.unlink()
+        st.cache_data.clear()
         st.rerun()
