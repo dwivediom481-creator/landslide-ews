@@ -1,0 +1,12 @@
+streamlit
+streamlit-folium
+folium
+altair
+pandas
+numpy
+scipy
+scikit-learn
+shapely
+requests
+joblib
+pillow
