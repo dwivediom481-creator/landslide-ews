@@ -1,0 +1,593 @@
+import hashlib, io, json, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
+from urllib.parse import quote
+
+import altair as alt
+import folium
+import joblib
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+from PIL import Image
+from scipy import stats
+from shapely.geometry import Point, shape
+from shapely.ops import unary_union
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import mean_absolute_error, roc_auc_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from streamlit_folium import st_folium
+
+st.set_page_config(page_title="Maharashtra Landslide Early Warning", page_icon="⛰️", layout="wide")
+
+CACHE = Path("cache"); CACHE.mkdir(exist_ok=True)
+MODEL_FILE = Path("models.joblib")
+GLC_URL = "https://raw.githubusercontent.com/frm1789/landslide-ea/master/global_landslide_catalog_export.csv"
+MH_URL = "https://raw.githubusercontent.com/udit-001/india-maps-data/main/geojson/states/maharashtra.geojson"
+ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
+FORECAST = "https://api.open-meteo.com/v1/forecast"
+GEOCODE = "https://geocoding-api.open-meteo.com/v1/search"
+TILE = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/11/{x}/{y}.png"
+TZ = "Asia/Kolkata"
+TRAIN_UNTIL = pd.Timestamp("2020-12-31")   # train on events up to 2020, test on 2021-2025
+
+LEVELS = ["Green", "Yellow", "Orange", "Red"]
+COLORS = {"Green": "#2e9e44", "Yellow": "#e6b800", "Orange": "#f07c00", "Red": "#d62020"}
+ACTIONS = {"Green": "No action needed. Keep watching the weather.",
+           "Yellow": "Be alert. Look for cracks, bulging ground or muddy water on slopes. Clear drains.",
+           "Orange": "Be ready to move. Avoid ghat roads. Keep an emergency kit ready. Officials: alert village staff.",
+           "Red": "Move people living below steep slopes to safe shelter now. Close ghat roads. Inform taluka control room."}
+SUSC = ["low", "moderate", "high"]
+# events after the NASA catalogue (news reports); accuracy "1 km" = village located, "10 km" = taluka level
+RECENT = [
+    ("2005-07-26", 18.10, 73.45, "Jui, Mahad, Raigad", "10 km"),
+    ("2005-07-26", 18.12, 73.36, "Dasgaon, Mahad, Raigad", "10 km"),
+    ("2021-07-18", 19.05, 72.905, "Chembur (Bharat Nagar), Mumbai", "1 km"),
+    ("2021-07-18", 19.105, 72.935, "Vikhroli, Mumbai", "1 km"),
+    ("2021-07-22", 18.17, 73.55, "Taliye, Mahad, Raigad", "10 km"),
+    ("2021-07-22", 17.95, 73.50, "Sakhar Sutarwadi, Poladpur, Raigad", "10 km"),
+    ("2021-07-22", 17.97, 73.47, "Kevnale, Poladpur, Raigad", "10 km"),
+    ("2021-07-22", 17.40, 73.75, "Mirgaon, Patan, Satara", "10 km"),
+    ("2021-07-22", 17.43, 73.80, "Ambeghar, Patan, Satara", "10 km"),
+    ("2021-07-22", 17.38, 73.78, "Humbarli, Patan, Satara", "10 km"),
+    ("2021-07-22", 17.33, 73.83, "Dhokavle, Patan, Satara", "10 km"),
+    ("2021-07-22", 17.98, 73.73, "Kondavli, Wai, Satara", "10 km"),
+    ("2021-07-22", 17.99, 73.75, "Mojezor, Wai, Satara", "10 km"),
+    ("2021-07-22", 17.78, 73.43, "Posare, Khed, Ratnagiri", "10 km"),
+    ("2021-07-24", 18.235, 73.445, "Hirkaniwadi (Raigad fort), Mahad", "1 km"),
+    ("2023-07-19", 18.93, 73.225, "Irshalwadi, Khalapur, Raigad", "1 km"),
+    ("2025-06-23", 19.161, 73.688, "Pasarwadi (Malin), Ambegaon, Pune", "1 km"),
+]
+EXAMPLES = {"Irshalwadi - 19 Jul 2023": (18.93, 73.225, "2023-07-19"),
+            "Taliye - 22 Jul 2021": (18.17, 73.55, "2021-07-22"),
+            "Mirgaon, Satara - 22 Jul 2021": (17.40, 73.75, "2021-07-22"),
+            "Malin - 30 Jul 2014": (19.161, 73.688, "2014-07-30")}
+RAIN_F = ["r1", "r2", "r3", "r5", "r7", "r15", "r30", "api"]
+TERR_F = ["elevation", "slope_centre", "slope_mean", "slope_max", "relief", "tpi", "roughness"]
+
+
+# ============================================================== downloading (cached on disk)
+_used = []
+
+
+def throttle(w, limit=500):
+    """Open-Meteo free tier: 600 calls a minute; a request longer than 2 weeks counts as several."""
+    while True:
+        now = time.time()
+        _used[:] = [(t, x) for t, x in _used if now - t < 60]
+        if sum(x for _, x in _used) + w <= limit or not _used:
+            _used.append((now, w))
+            return
+        time.sleep(max(0.5, 60 - (now - _used[0][0])))
+
+
+def fetch(url, params=None, max_age=None, raw=False, weight=1.0):
+    key = hashlib.md5((url + json.dumps(params or {}, sort_keys=True)).encode()).hexdigest()
+    f = CACHE / key
+    if f.exists() and (max_age is None or time.time() - f.stat().st_mtime < max_age):
+        b = f.read_bytes()
+        return b if raw else json.loads(b)
+    if "open-meteo" in url:
+        throttle(weight)
+    for i in range(6):
+        try:
+            r = requests.get(url, params=params, timeout=60)
+        except requests.RequestException:
+            time.sleep(3)
+            continue
+        if r.status_code == 429:
+            if "daily" in r.text.lower():
+                break
+            time.sleep(20 * (i + 1))
+            continue
+        if r.status_code >= 500:
+            time.sleep(5)
+            continue
+        if r.status_code != 200:
+            raise RuntimeError(r.text[:200])
+        f.write_bytes(r.content)
+        return r.content if raw else r.json()
+    if f.exists():
+        b = f.read_bytes()
+        return b if raw else json.loads(b)
+    raise RuntimeError(f"Could not download data from {url.split('/')[2]}. Check internet / try later.")
+
+
+def rain_archive(lat, lon, start, end):
+    lat, lon = round(float(lat), 2), round(float(lon), 2)
+    last_ok = pd.Timestamp(date.today()) - pd.Timedelta(days=6)
+    start, end = pd.Timestamp(start), min(pd.Timestamp(end), last_ok)
+    parts, y = [], start.year
+    while y <= end.year:
+        a, b = max(start, pd.Timestamp(y, 1, 1)), min(end, pd.Timestamp(y + 5, 12, 31))
+        js = fetch(ARCHIVE, dict(latitude=lat, longitude=lon, start_date=f"{a:%Y-%m-%d}", end_date=f"{b:%Y-%m-%d}",
+                                 daily="precipitation_sum", timezone=TZ),
+                   max_age=None if b < last_ok else 86400, weight=((b - a).days + 1) / 14)
+        parts.append(pd.Series(js["daily"]["precipitation_sum"], index=pd.to_datetime(js["daily"]["time"]), dtype=float))
+        y += 6
+    s = pd.concat(parts)
+    return s[~s.index.duplicated()].fillna(0).rename("rain_mm")
+
+
+def rain_forecast(lat, lon):
+    js = fetch(FORECAST, dict(latitude=round(lat, 2), longitude=round(lon, 2), past_days=92, forecast_days=16,
+                              daily="precipitation_sum,precipitation_probability_max", timezone=TZ),
+               max_age=3 * 3600, weight=8)
+    d = js["daily"]
+    return pd.DataFrame({"rain_mm": pd.to_numeric(pd.Series(d["precipitation_sum"]), errors="coerce").values,
+                         "chance": pd.to_numeric(pd.Series(d["precipitation_probability_max"]), errors="coerce").values},
+                        index=pd.to_datetime(d["time"]))
+
+
+def rain_now(lat, lon):
+    fc = rain_forecast(lat, lon)
+    old = rain_archive(lat, lon, fc.index[0] - pd.Timedelta(days=40), fc.index[0] - pd.Timedelta(days=1)).to_frame()
+    df = pd.concat([old, fc])
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df["rain_mm"] = df.rain_mm.fillna(0)
+    return df
+
+
+def search_place(name):
+    js = fetch(GEOCODE, dict(name=name, count=20, language="en", format="json", countryCode="IN"), max_age=30 * 86400)
+    return [r for r in js.get("results", []) if "Maharashtra" in (r.get("admin1") or "")]
+
+
+def _tile(xy):
+    arr = np.asarray(Image.open(io.BytesIO(fetch(TILE.format(x=xy[0], y=xy[1]), raw=True))).convert("RGB"), float)
+    return arr[..., 0] * 256 + arr[..., 1] + arr[..., 2] / 256 - 32768
+
+
+def elevation(lats, lons):
+    """AWS Terrain Tiles, zoom 11 (~70 m pixels)."""
+    px = (np.asarray(lons) + 180) / 360 * 2048 * 256
+    py = (1 - np.arcsinh(np.tan(np.radians(np.asarray(lats)))) / np.pi) / 2 * 2048 * 256
+    tx, ty = (px // 256).astype(int), (py // 256).astype(int)
+    keys = sorted(set(zip(tx.tolist(), ty.tolist())))
+    with ThreadPoolExecutor(8) as ex:
+        tiles = dict(zip(keys, ex.map(_tile, keys)))
+    ix, iy = (px % 256).astype(int), (py % 256).astype(int)
+    return np.array([tiles[(a, b)][j, i] for a, b, i, j in zip(tx, ty, ix, iy)])
+
+
+# ============================================================== data
+@st.cache_data
+def districts():
+    gj = json.loads(fetch(MH_URL, raw=True))
+    feats = [{"type": "Feature", "properties": {"district": f["properties"]["district"]},
+              "geometry": shape(f["geometry"]).simplify(0.01).__geo_interface__} for f in gj["features"]]
+    return {"type": "FeatureCollection", "features": feats}
+
+
+@st.cache_resource
+def state_shape():
+    return unary_union([shape(f["geometry"]) for f in districts()["features"]])
+
+
+def in_mh(lat, lon):
+    return state_shape().contains(Point(lon, lat))
+
+
+def district_of(lat, lon):
+    for f in districts()["features"]:
+        if shape(f["geometry"]).contains(Point(lon, lat)):
+            return f["properties"]["district"]
+    return "-"
+
+
+@st.cache_data
+def landslides():
+    d = pd.read_csv(io.BytesIO(fetch(GLC_URL, raw=True)))
+    d["date"] = pd.to_datetime(d.event_date, format="%m/%d/%Y %I:%M:%S %p", errors="coerce")
+    d = d[d.latitude.between(15.5, 22.2) & d.longitude.between(72.5, 81) & ~d.landslide_trigger.isin(["construction", "mining"])]
+    area = state_shape().buffer(0.05)
+    d = d[[area.contains(Point(x, y)) for x, y in zip(d.longitude, d.latitude)]]
+    out = pd.DataFrame(dict(date=d.date.dt.normalize(), lat=d.latitude, lon=d.longitude,
+                            place=d.location_description.str.slice(0, 70), accuracy=d.location_accuracy.fillna("unknown"),
+                            source="NASA Global Landslide Catalog"))
+    rec = pd.DataFrame(RECENT, columns=["date", "lat", "lon", "place", "accuracy"])
+    rec["date"], rec["source"] = pd.to_datetime(rec.date), "news reports"
+    return pd.concat([out, rec]).dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+
+
+# ============================================================== features
+def rain_features(rain):
+    f = pd.DataFrame(index=rain.index)
+    for n in (1, 2, 3, 5, 7, 15, 30):
+        f[f"r{n}"] = rain.rolling(n, min_periods=1).sum()
+    a, api = 0.0, []
+    for v in rain.values:
+        a = 0.9 * a + v
+        api.append(a)
+    f["api"] = api
+    # running rain event (E, D): ends after 2 days below 5 mm
+    E, D, on, e, n, dry = [], [], False, 0.0, 0, 0
+    for r in rain.values:
+        if r > 5:
+            if not on:
+                on, e, n, dry = True, 0.0, 0, 0
+            e, n, dry = e + r, n + 1 + dry, 0
+        elif on:
+            e, dry = e + r, dry + 1
+            if dry >= 2:
+                on, e, n = False, 0.0, 0
+        E.append(e if on else 0.0)
+        D.append(n if on else 0)
+    f["E"], f["D"] = E, D
+    return f
+
+
+def logx(f):
+    return np.log1p(f[RAIN_F].clip(lower=0).values)
+
+
+def terrain(lats, lons):
+    """7x7 elevation points ~300 m apart around each place -> slope, relief, roughness."""
+    lats, lons = np.asarray(lats, float), np.asarray(lons, float)
+    off = (np.arange(7) - 3) * 0.0027
+    glat = lats[:, None, None] + off[::-1][None, :, None] + 0 * off[None, None, :]
+    glon = lons[:, None, None] + off[None, None, :] + 0 * off[None, :, None]
+    z = elevation(glat.ravel(), glon.ravel()).reshape(len(lats), 7, 7)
+    rows = []
+    for k in range(len(lats)):
+        gy, gx = np.gradient(z[k], 0.0027 * 111320, 0.0027 * 111320 * np.cos(np.radians(lats[k])))
+        s = np.degrees(np.arctan(np.hypot(gx, gy)))
+        rows.append(dict(elevation=z[k, 3, 3], slope_centre=s[2:5, 2:5].mean(), slope_mean=s.mean(),
+                         slope_max=s.max(), relief=np.ptp(z[k]), tpi=z[k, 3, 3] - z[k].mean(), roughness=z[k].std()))
+    return pd.DataFrame(rows)
+
+
+# ============================================================== training (first run only)
+def train(log, bar):
+    ev = landslides()
+    log(f"{len(ev)} dated landslides in Maharashtra, {ev.date.min():%Y}-{ev.date.max():%Y} ({(ev.date <= TRAIN_UNTIL).sum()} used for training, "
+        f"{(ev.date > TRAIN_UNTIL).sum()} kept for testing)")
+
+    # --- rain trigger model: landslide days vs other monsoon days at the same places
+    ev["cell"] = list(zip((ev.lat / 0.25).round() * 0.25, (ev.lon / 0.25).round() * 0.25))
+    groups = list(ev.groupby(["cell", ev.date.dt.year]))
+    rows = []
+    for i, ((cell, yr), g) in enumerate(groups):
+        bar.progress((i + 1) / len(groups), text=f"Rainfall around past landslides {i + 1}/{len(groups)}")
+        rain = rain_archive(cell[0], cell[1], f"{yr}-03-01", f"{yr}-11-30")
+        f = rain_features(rain)
+        f = f[f.index >= f"{yr}-04-01"].copy()
+        f["label"], f["year"] = 0, yr
+        for d in g.date:
+            f.loc[(f.index >= d - pd.Timedelta(days=2)) & (f.index <= d + pd.Timedelta(days=2)), "label"] = -1
+            if d in f.index:
+                f.loc[d, "label"] = 1
+        rows.append(f)
+    t = pd.concat(rows)
+    t = t[t.label >= 0]
+    tr, te = t[t.index <= TRAIN_UNTIL], t[t.index > TRAIN_UNTIL]
+    make = lambda: make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=3000))
+    p_cv = np.zeros(len(tr))
+    for yr in tr.year.unique():
+        m = (tr.year == yr).values
+        p_cv[m] = make().fit(logx(tr[~m]), tr.label[~m]).predict_proba(logx(tr[m]))[:, 1]
+    rain_model = make().fit(logx(tr), tr.label)
+    pos, neg = p_cv[tr.label.values == 1], p_cv[tr.label.values == 0]
+    rain_cut = [float(np.quantile(pos, q)) for q in (0.10, 0.25, 0.50)]     # Yellow / Orange / Red
+    evd = tr[tr.label == 1]
+    x, y = np.log10(evd.D.clip(lower=1)), np.log10(evd.E.clip(lower=1))
+    g, b = np.polyfit(x, y, 1)
+    mu, sd = stats.norm.fit(y - (g * x + b))
+    info = dict(n_train=int(tr.label.sum()), n_days=len(tr), cv_auc=roc_auc_score(tr.label, p_cv),
+                test_auc=roc_auc_score(te.label, rain_model.predict_proba(logx(te))[:, 1]) if te.label.sum() else None,
+                flagged={l: float((neg >= c).mean() * 100) for l, c in zip(LEVELS[1:], rain_cut)},
+                ed=(10 ** (b + stats.norm.ppf(0.05, mu, sd)), g))
+    log(f"Rain trigger model: AUC {info['cv_auc']:.2f} (leave-one-year-out), {info['test_auc'] or 0:.2f} on 2021-2025 landslides")
+
+    # --- susceptibility: terrain at landslide places vs random places in Maharashtra
+    bar.progress(0.0, text="Terrain (elevation tiles) for landslide and random places ...")
+    rng = np.random.default_rng(1)
+    rnd = []
+    while len(rnd) < 400:
+        la, lo = rng.uniform(15.6, 22.05), rng.uniform(72.65, 80.9)
+        if in_mh(la, lo):
+            rnd.append((la, lo))
+    rnd = np.array(rnd)
+    old = ev[(ev.date <= TRAIN_UNTIL) & ~ev.accuracy.isin(["10 km", "10km", "25km", "50km", "unknown"])]
+    X = terrain(np.r_[old.lat, rnd[:, 0]], np.r_[old.lon, rnd[:, 1]])[TERR_F].values
+    yy = np.r_[np.ones(len(old)), np.zeros(len(rnd))]
+    cands = {"Random Forest": lambda: RandomForestClassifier(300, min_samples_leaf=3, class_weight="balanced", random_state=0),
+             "Logistic Regression": lambda: make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))}
+    aucs = {}
+    for name, mk in cands.items():
+        p = np.zeros(len(yy))
+        for a, bb in StratifiedKFold(5, shuffle=True, random_state=0).split(X, yy):
+            p[bb] = mk().fit(X[a], yy[a]).predict_proba(X[bb])[:, 1]
+        aucs[name] = roc_auc_score(yy, p)
+    best = max(aucs, key=aucs.get)
+    susc_model = cands[best]().fit(X, yy)
+    p_rnd = susc_model.predict_proba(X[yy == 0])[:, 1]
+    susc_cut = [float(np.quantile(p_rnd, 0.6)), float(np.quantile(p_rnd, 0.85))]
+    info["susc"] = (best, aucs)
+    log(f"Susceptibility: {best} chosen, AUC " + ", ".join(f"{k} {v:.2f}" for k, v in aucs.items()))
+    M = dict(rain_model=rain_model, rain_cut=rain_cut, susc_model=susc_model, susc_cut=susc_cut, info=info)
+
+    # --- back-test on landslides after 2020 (never seen in training)
+    bt = []
+    for e in ev[ev.date > TRAIN_UNTIL].itertuples():
+        df, s = replay(M, e.lat, e.lon, e.date, before=5, after=0)
+        lv = lambda k: LEVELS[int(df.level_idx.get(e.date - pd.Timedelta(days=k), 0))]
+        bt.append({"date": f"{e.date:%d %b %Y}", "place": e.place, "3 days before": lv(3), "2 days before": lv(2),
+                   "1 day before": lv(1), "on the day": lv(0), "3-day rain (mm)": round(df.r3.get(e.date, np.nan))})
+    M["backtest"] = pd.DataFrame(bt)
+    joblib.dump(M, MODEL_FILE)
+    return M
+
+
+# ============================================================== risk
+def assess(M, lat, lon, rain, movement=False):
+    s = terrain([lat], [lon]).iloc[0]
+    s["p"] = M["susc_model"].predict_proba(s[TERR_F].values[None, :].astype(float))[0, 1]
+    s["level"] = int(np.digitize(s.p, M["susc_cut"]))
+    f = rain_features(rain.rain_mm)
+    df = rain.join(f)
+    df["p_trigger"] = M["rain_model"].predict_proba(logx(f))[:, 1]
+    df["rain_level"] = np.digitize(df.p_trigger, M["rain_cut"])
+    a5, g = M["info"]["ed"]
+    df["ed_ratio"] = df.E / (a5 * df.D.clip(lower=1) ** g)
+    df["level_idx"] = np.clip(df.rain_level + s.level - 1 + int(movement) - 1, 0, 3)
+    df["level"] = df.level_idx.map(dict(enumerate(LEVELS)))
+    return df, s
+
+
+def replay(M, lat, lon, day, movement=False, before=45, after=10):
+    day = pd.Timestamp(day)
+    rain = rain_archive(lat, lon, day - pd.Timedelta(days=before + 40), day + pd.Timedelta(days=after)).to_frame()
+    rain["chance"] = np.nan
+    df, s = assess(M, lat, lon, rain, movement)
+    return df[df.index >= day - pd.Timedelta(days=before)], s
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner=False)
+def get_risk(_M, lat, lon, movement, replay_day):
+    if replay_day:
+        return replay(_M, lat, lon, replay_day, movement)
+    return assess(_M, lat, lon, rain_now(lat, lon), movement)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_rain_ml(lat, lon, recent):
+    return rain_ml(lat, lon, recent)
+
+
+def reasons(row, s):
+    out = [f"{row.r3:.0f} mm rain in 3 days, {row.r15:.0f} mm in 15 days",
+           f"rain trigger chance {row.p_trigger * 100:.0f}% (learned from past Maharashtra landslides)"]
+    if row.ed_ratio >= 1:
+        out.append(f"rain is {row.ed_ratio:.1f}x the landslide rainfall threshold")
+    out.append(f"{SUSC[int(s.level)]} slope susceptibility (slope {s.slope_mean:.0f}°, relief {s.relief:.0f} m)")
+    return out
+
+
+def rain_ml(lat, lon, recent):
+    """Next-7-day rain from past data at this place (gradient boosting vs 'normal' climatology)."""
+    hist = rain_archive(lat, lon, "2010-01-01", date.today())
+    full = pd.concat([hist, recent.loc[recent.index <= pd.Timestamp(date.today()), "rain_mm"]])
+    full = full[~full.index.duplicated(keep="first")].sort_index()
+    nxt = full[::-1].rolling(7, min_periods=7).sum()[::-1].shift(-1)
+    split = pd.Timestamp("2022-01-01")
+    clim = nxt[nxt.index < split].groupby(nxt.index[nxt.index < split].dayofyear).mean()
+    clim = clim.reindex(range(1, 367)).interpolate().bfill().rolling(15, center=True, min_periods=1).mean()
+    X = pd.DataFrame(index=full.index)
+    X["sin"], X["cos"] = np.sin(2 * np.pi * full.index.dayofyear / 365.25), np.cos(2 * np.pi * full.index.dayofyear / 365.25)
+    for n in (1, 3, 7, 15, 30):
+        X[f"r{n}"] = full.rolling(n, min_periods=1).sum()
+    X["normal"] = clim.reindex(full.index.dayofyear).values
+    ok = nxt.notna()
+    tr, te = ok & (X.index < split), ok & (X.index >= split)
+    reg = HistGradientBoostingRegressor(loss="poisson", max_iter=300, learning_rate=0.05, random_state=0).fit(X[tr], nxt[tr])
+    pred = reg.predict(X[te])
+    skill = dict(mae=mean_absolute_error(nxt[te], pred), mae_normal=mean_absolute_error(nxt[te], X.normal[te]))
+    curve = pd.DataFrame({"actual": nxt[te], "model": pred, "normal": X.normal[te]})
+    reg.fit(X[ok], nxt[ok])
+    nxt7 = float(reg.predict(X.iloc[[-1]])[0])
+    monthly = full.groupby([full.index.year, full.index.month]).sum().unstack()
+    return nxt7, float(X.normal.iloc[-1]), skill, curve, monthly
+
+
+# ============================================================== app
+st.title("⛰️ Maharashtra Landslide Early Warning")
+
+if not MODEL_FILE.exists():
+    st.info("First run: training on real data (NASA landslide catalogue, ERA5 rainfall, terrain). "
+            "This downloads free data and takes about 5-10 minutes. It happens only once.")
+    if st.button("Start training", type="primary"):
+        bar = st.progress(0.0)
+        with st.status("Training ...", expanded=True) as box:
+            train(st.write, bar)
+            st.cache_data.clear()
+            box.update(label="Training finished", state="complete")
+        st.rerun()
+    st.stop()
+
+M = joblib.load(MODEL_FILE)
+if "loc" not in st.session_state:
+    st.session_state.loc = dict(name="Irshalwadi, Khalapur (Raigad)", lat=18.93, lon=73.225)
+
+with st.sidebar:
+    st.header("📍 Location")
+    how = st.radio("Choose by", ["Search village / town", "District", "Coordinates", "Click on map"])
+    if how == "Search village / town":
+        q = st.text_input("Name", placeholder="e.g. Mahabaleshwar, Malshej, Khed")
+        if q:
+            res = search_place(q)
+            if res:
+                labels = [f"{r['name']}, {r.get('admin3') or ''} {r.get('admin2') or ''}".strip(", ") for r in res]
+                i = st.selectbox("Results", range(len(res)), format_func=lambda k: labels[k])
+                if st.button("Use this place", type="primary"):
+                    st.session_state.loc = dict(name=labels[i], lat=res[i]["latitude"], lon=res[i]["longitude"])
+            else:
+                st.warning("Not found in Maharashtra.")
+    elif how == "District":
+        feats = districts()["features"]
+        names = sorted(f["properties"]["district"] for f in feats)
+        d = st.selectbox("District", names, index=names.index("Raigad"))
+        if st.button("Use this district", type="primary"):
+            p = shape(next(f["geometry"] for f in feats if f["properties"]["district"] == d)).representative_point()
+            st.session_state.loc = dict(name=f"{d} district", lat=p.y, lon=p.x)
+    elif how == "Coordinates":
+        la = st.number_input("Latitude", 15.6, 22.1, float(st.session_state.loc["lat"]), format="%.4f")
+        lo = st.number_input("Longitude", 72.6, 80.9, float(st.session_state.loc["lon"]), format="%.4f")
+        if st.button("Use coordinates", type="primary"):
+            if in_mh(la, lo):
+                st.session_state.loc = dict(name=f"{la:.4f}, {lo:.4f}", lat=la, lon=lo)
+            else:
+                st.error("Outside Maharashtra.")
+    else:
+        st.caption("Open the Map tab and click a place.")
+    st.divider()
+    movement = st.checkbox("Cracks / ground movement reported here", help="Raises the level by one step.")
+    replay_day = None
+    if st.toggle("Replay a past date"):
+        ex = st.selectbox("Known disaster", ["(pick a date)"] + list(EXAMPLES))
+        if ex in EXAMPLES:
+            la, lo, replay_day = EXAMPLES[ex]
+            st.session_state.loc = dict(name=ex.split(" - ")[0], lat=la, lon=lo)
+        else:
+            replay_day = str(st.date_input("Date", date(2023, 7, 19), min_value=date(1995, 1, 1), max_value=date.today()))
+
+loc = st.session_state.loc
+st.caption(f"**{loc['name']}** · {district_of(loc['lat'], loc['lon'])} district · {loc['lat']:.4f}, {loc['lon']:.4f}"
+           + (f" · replay of **{pd.Timestamp(replay_day):%d %b %Y}**" if replay_day else ""))
+
+try:
+    with st.spinner("Getting rainfall, forecast and terrain ..."):
+        df, s = get_risk(M, loc["lat"], loc["lon"], movement, replay_day)
+except Exception as e:
+    st.error(str(e))
+    st.stop()
+
+t1, t2, t3, t4 = st.tabs(["🚦 Risk", "🌧️ Rainfall", "🗺️ Map", "📚 Accuracy & past landslides"])
+
+with t1:
+    today = pd.Timestamp(replay_day) if replay_day else pd.Timestamp(date.today())
+    now = df.loc[today]
+    ahead = df[df.index >= today].head(3)
+    worst = ahead.loc[ahead.level_idx.idxmax()]
+    c1, c2 = st.columns([1, 1.3])
+    with c1:
+        st.markdown(f"<div style='background:{COLORS[now.level]};color:white;padding:22px;border-radius:14px'>"
+                    f"<div>Today · {today:%d %b %Y}</div><div style='font-size:44px;font-weight:700'>{now.level}</div>"
+                    f"<div>{ACTIONS[now.level]}</div></div>", unsafe_allow_html=True)
+        st.markdown("**Why**\n" + "\n".join(f"- {r}" for r in reasons(now, s)) + ("\n- ground movement reported" if movement else ""))
+    with c2:
+        a, b, c, d = st.columns(4)
+        a.metric("Rain last 3 days", f"{now.r3:.0f} mm")
+        b.metric("Rain last 30 days", f"{now.r30:.0f} mm")
+        c.metric("Next 3 days", f"{df[df.index > today].head(3).rain_mm.sum():.0f} mm")
+        d.metric("Susceptibility", SUSC[int(s.level)].title())
+        a, b, c = st.columns(3)
+        a.metric("Elevation", f"{s.elevation:.0f} m")
+        b.metric("Average slope (±1 km)", f"{s.slope_mean:.0f}°")
+        c.metric("Relief (±1 km)", f"{s.relief:.0f} m")
+        st.markdown(f"**Highest level in next 3 days: <span style='color:{COLORS[worst.level]}'>{worst.level}</span> "
+                    f"({worst.name:%d %b})**", unsafe_allow_html=True)
+    show = df[df.index >= today - pd.Timedelta(days=21)].reset_index(names="date")
+    show["part"] = np.where(show.date > today, "forecast", "observed")
+    chart = alt.Chart(show).mark_bar().encode(
+        x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Daily rain (mm)"),
+        color=alt.Color("level:N", scale=alt.Scale(domain=LEVELS, range=list(COLORS.values()))),
+        opacity=alt.condition(alt.datum.part == "forecast", alt.value(0.5), alt.value(1)),
+        tooltip=["date:T", "rain_mm:Q", "level:N", alt.Tooltip("p_trigger:Q", format=".0%")])
+    st.altair_chart(chart.properties(height=250, title="Last 3 weeks and coming days (faded = forecast)"), width="stretch")
+    if worst.level_idx >= 2:
+        text = (f"LANDSLIDE {worst.level.upper()} ALERT - {loc['name']} - {worst.name:%d %b %Y}\n"
+                f"Reason: {'; '.join(reasons(worst, s))}.\nWhat to do: {ACTIONS[worst.level]}")
+        st.warning("Alert message ready")
+        st.code(text, language=None)
+        a, b = st.columns(2)
+        a.link_button("Send on WhatsApp", "https://wa.me/?text=" + quote(text), width="stretch")
+        b.link_button("Send as SMS", "sms:?body=" + quote(text), width="stretch")
+
+with t2:
+    if replay_day:
+        st.info("Rainfall forecast is for today; switch off replay to see it.")
+    else:
+        fc = df[df.index > pd.Timestamp(date.today())].reset_index(names="date")
+        st.subheader("Next 16 days - weather model forecast (Open-Meteo)")
+        st.altair_chart(alt.Chart(fc).mark_bar(color="#3b7dd8").encode(
+            x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Rain (mm)"),
+            tooltip=["date:T", "rain_mm:Q", "chance:Q"]).properties(height=220), width="stretch")
+        st.caption(f"Next 7 days: **{fc.head(7).rain_mm.sum():.0f} mm** · next 16 days: **{fc.rain_mm.sum():.0f} mm**")
+        st.subheader("Prediction from past data (machine learning)")
+        if st.button("Train rainfall model for this place (15 years of data)", type="primary"):
+            with st.spinner("Downloading 15 years of rain and training ..."):
+                nxt7, normal, skill, curve, monthly = get_rain_ml(loc["lat"], loc["lon"], df[["rain_mm"]])
+            a, b = st.columns(2)
+            a.metric("Predicted rain, next 7 days", f"{nxt7:.0f} mm", f"{nxt7 - normal:+.0f} mm vs normal")
+            b.metric("Normal for this week", f"{normal:.0f} mm")
+            st.markdown(f"Tested on 2022-now (never seen in training): average error **{skill['mae']:.0f} mm** per week "
+                        f"vs **{skill['mae_normal']:.0f} mm** for the normal guess "
+                        f"(**{(1 - skill['mae'] / skill['mae_normal']) * 100:.0f}% better**).")
+            cv = curve.tail(400).reset_index(names="date").melt("date", var_name="series", value_name="mm")
+            st.altair_chart(alt.Chart(cv).mark_line().encode(x=alt.X("date:T", title=None), y="mm:Q", color="series:N")
+                            .properties(height=250, title="Actual vs predicted next-7-day rain"), width="stretch")
+            monthly.columns = [pd.Timestamp(2000, m, 1).strftime("%b") for m in monthly.columns]
+            monthly.index = monthly.index.astype(str)
+            st.dataframe(monthly.round(0), width="stretch")
+
+with t3:
+    m = folium.Map(location=[19.0, 76.5], zoom_start=6)
+    folium.GeoJson(districts(), style_function=lambda f: dict(color="#555", weight=1, fillOpacity=0),
+                   tooltip=folium.GeoJsonTooltip(["district"])).add_to(m)
+    for e in landslides().itertuples():
+        folium.CircleMarker([e.lat, e.lon], radius=4, color="#8b0000", fill=True,
+                            tooltip=f"{e.date:%d %b %Y} - {e.place}").add_to(m)
+    folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"]).add_to(m)
+    st.caption("Red dots = past landslides. Click anywhere in Maharashtra to check that place.")
+    res = st_folium(m, height=550, use_container_width=True, returned_objects=["last_clicked"], key="map")
+    click = (res or {}).get("last_clicked")
+    if click and click != st.session_state.get("last_click"):
+        st.session_state.last_click = click
+        if in_mh(click["lat"], click["lng"]):
+            st.session_state.loc = dict(name=f"Map point {click['lat']:.3f}, {click['lng']:.3f}", lat=click["lat"], lon=click["lng"])
+            st.rerun()
+
+with t4:
+    info = M["info"]
+    a, b, c = st.columns(3)
+    a.metric("Rain model AUC (leave-one-year-out)", f"{info['cv_auc']:.2f}")
+    b.metric("Rain model AUC on 2021-2025 landslides", f"{info['test_auc']:.2f}" if info["test_auc"] else "-")
+    c.metric(f"Susceptibility AUC ({info['susc'][0]})", f"{info['susc'][1][info['susc'][0]]:.2f}")
+    st.markdown(f"Trained on **{info['n_train']}** landslide days and **{info['n_days']:,}** normal days. "
+                "Normal monsoon days that still get flagged: "
+                + ", ".join(f"{k} {v:.0f}%" for k, v in info["flagged"].items())
+                + f". Rainfall threshold: **E = {info['ed'][0]:.0f} × D^{info['ed'][1]:.2f}**.")
+    st.subheader("Landslides 2021-2025 (not used in training)")
+    st.dataframe(M["backtest"].style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else ""),
+                 hide_index=True, width="stretch")
+    st.subheader("All past landslides")
+    st.dataframe(landslides().sort_values("date", ascending=False), hide_index=True, width="stretch", height=300)
+    if st.button("Retrain models"):
+        MODEL_FILE.unlink()
+        st.rerun()
