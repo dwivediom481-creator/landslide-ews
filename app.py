@@ -441,16 +441,28 @@ CSS = """
 .stApp {background: linear-gradient(180deg, #e0f2fe 0%, #bae6fd 45%, #e0f2fe 100%); background-attachment: fixed;}
 [data-testid="stHeader"] {background: transparent;}
 .stApp, .stApp p, .stApp li, .stApp label, .stApp span, .stApp td, .stApp th {color: #1e3a8a;}
-.stApp h1, .stApp h2, .stApp h3, .stApp h4, [data-testid="stSidebar"] h2 {color: #6d28d9 !important;}
+.main h1, .main h2, .main h3, .main h4, [data-testid="stMain"] h1, [data-testid="stMain"] h2, [data-testid="stMain"] h3 {color: #6d28d9 !important;}
 .stApp b, .stApp strong {color: #5b21b6;}
 [data-testid="stMetricLabel"] p {color: #7c3aed !important; font-weight: 600;}
 [data-testid="stMetricValue"], [data-testid="stMetricValue"] div {color: #1e3a8a !important;}
 [data-testid="stCaptionContainer"] p {color: #3b4a8f !important;}
 .stTabs button[data-baseweb="tab"] p {color: #1e3a8a; font-weight: 600;}
 .stTabs button[aria-selected="true"] p {color: #7c3aed !important;}
-[data-testid="stSidebar"] label p {color: #1e3a8a !important;}
-[data-testid="stSidebar"] {background: rgba(255, 255, 255, .72); backdrop-filter: blur(10px);
-    border-right: 1px solid rgba(2, 132, 199, .15);}
+
+section[data-testid="stSidebar"] {background: linear-gradient(180deg, #2e2a4f 0%, #3b3561 60%, #2a2547 100%) !important;
+    border-right: 1px solid rgba(167, 139, 250, .25);}
+section[data-testid="stSidebar"] *:not(svg):not(path) {color: #ede9fe !important;}
+section[data-testid="stSidebar"] h2 {color: #ffffff !important;}
+section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {color: #c4b5fd !important;}
+section[data-testid="stSidebar"] [data-baseweb="select"] > div, section[data-testid="stSidebar"] input,
+section[data-testid="stSidebar"] [data-baseweb="input"] {background: #4a4378 !important; border-color: #6d5fb3 !important;}
+section[data-testid="stSidebar"] [data-baseweb="select"] *, section[data-testid="stSidebar"] [data-testid="stSelectbox"] div:has(input) {background-color: #4a4378 !important; border-color: #6d5fb3 !important;}
+section[data-testid="stSidebar"] [data-baseweb="checkbox"] div, section[data-testid="stSidebar"] label[data-baseweb="checkbox"] > div:first-child {border-color: #c4b5fd !important;}
+section[data-testid="stSidebar"] input::placeholder {color: #b8acf0 !important;}
+section[data-testid="stSidebar"] .stButton button {background: #7c3aed !important; border: none !important;}
+section[data-testid="stSidebar"] .stButton button:hover {background: #8b5cf6 !important;}
+section[data-testid="stSidebar"] hr {border-color: rgba(237, 233, 254, .2) !important;}
+section[data-testid="stSidebar"] svg {fill: #ede9fe; color: #ede9fe;}
 .block-container {padding-top: 2rem; animation: fadeUp .6s ease both;}
 .hero {background: linear-gradient(120deg, #1e3a8a 0%, #6d28d9 55%, #38bdf8 100%); color: #fff; border-radius: 22px;
     padding: 26px 32px; box-shadow: 0 12px 30px rgba(3, 105, 161, .28); margin-bottom: 18px; animation: fadeUp .5s ease both;}
