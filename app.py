@@ -454,11 +454,18 @@ section[data-testid="stSidebar"] {background: linear-gradient(180deg, #2e2a4f 0%
 section[data-testid="stSidebar"] *:not(svg):not(path) {color: #ede9fe !important;}
 section[data-testid="stSidebar"] h2 {color: #ffffff !important;}
 section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {color: #c4b5fd !important;}
-section[data-testid="stSidebar"] [data-baseweb="select"] > div, section[data-testid="stSidebar"] input,
-section[data-testid="stSidebar"] [data-baseweb="input"] {background: #4a4378 !important; border-color: #6d5fb3 !important;}
-section[data-testid="stSidebar"] [data-baseweb="select"] *, section[data-testid="stSidebar"] [data-testid="stSelectbox"] div:has(input) {background-color: #4a4378 !important; border-color: #6d5fb3 !important;}
-section[data-testid="stSidebar"] [data-baseweb="checkbox"] div, section[data-testid="stSidebar"] label[data-baseweb="checkbox"] > div:first-child {border-color: #c4b5fd !important;}
-section[data-testid="stSidebar"] input::placeholder {color: #b8acf0 !important;}
+section[data-testid="stSidebar"] [data-baseweb="select"] > div, section[data-testid="stSidebar"] [data-baseweb="input"],
+section[data-testid="stSidebar"] [data-baseweb="base-input"], section[data-testid="stSidebar"] div:has(> input),
+section[data-testid="stSidebar"] input {background-color: #f5f3ff !important; border-color: #a78bfa !important;}
+section[data-testid="stSidebar"] [data-testid="stDateInputField"] {background-color: #f5f3ff !important;
+    border: 1px solid #a78bfa !important; border-radius: 8px;}
+section[data-testid="stSidebar"] input, section[data-testid="stSidebar"] [data-baseweb="select"] *,
+section[data-testid="stSidebar"] div:has(> input) *, section[data-testid="stSidebar"] [data-testid="stDateInputField"] *,
+section[data-testid="stSidebar"] [data-testid="stNumberInput"] button * {
+    color: #1e3a8a !important; -webkit-text-fill-color: #1e3a8a !important;}
+section[data-testid="stSidebar"] [data-baseweb="select"] svg, section[data-testid="stSidebar"] div:has(> input) svg,
+section[data-testid="stSidebar"] [data-testid="stDateInputField"] svg {color: #1e3a8a !important;}
+section[data-testid="stSidebar"] input::placeholder {color: #6b6fa8 !important; -webkit-text-fill-color: #6b6fa8 !important;}
 section[data-testid="stSidebar"] .stButton button {background: #7c3aed !important; border: none !important;}
 section[data-testid="stSidebar"] .stButton button:hover {background: #8b5cf6 !important;}
 section[data-testid="stSidebar"] hr {border-color: rgba(237, 233, 254, .2) !important;}
@@ -496,7 +503,7 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 def chart_style(c):
     return c.properties(background="transparent").configure_view(strokeWidth=0).configure_axis(
-        gridColor="#cfe8f7", labelColor="#1e3a8a", titleColor="#6d28d9").configure_title(color="#6d28d9").configure_legend(
+        gridColor="#cfe8f7", labelColor="#1e3a8a", titleColor="#6d28d9").configure_title(color="#6d28d9", dx=6).configure_legend(
         labelColor="#1e3a8a", titleColor="#6d28d9")
 
 
