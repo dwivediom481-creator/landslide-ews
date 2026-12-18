@@ -1,4 +1,4 @@
-import hashlib, io, json, time
+import hashlib, io, json, os, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -444,7 +444,8 @@ CSS = """
 .main h1, .main h2, .main h3, .main h4, [data-testid="stMain"] h1, [data-testid="stMain"] h2, [data-testid="stMain"] h3 {color: #6d28d9 !important;}
 .stApp b, .stApp strong {color: #5b21b6;}
 [data-testid="stMetricLabel"] p {color: #7c3aed !important; font-weight: 600;}
-[data-testid="stMetricValue"], [data-testid="stMetricValue"] div {color: #1e3a8a !important;}
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] div {color: #1e3a8a !important; font-size: 1.7rem !important;
+    white-space: nowrap !important; overflow: visible !important; text-overflow: clip !important;}
 [data-testid="stCaptionContainer"] p {color: #3b4a8f !important;}
 .stTabs button[data-baseweb="tab"] p {color: #1e3a8a; font-weight: 600;}
 .stTabs button[aria-selected="true"] p {color: #7c3aed !important;}
@@ -507,202 +508,554 @@ def chart_style(c):
         labelColor="#1e3a8a", titleColor="#6d28d9")
 
 
-# ============================================================== app
-st.markdown("<div class='hero'><h1>⛰️ Maharashtra Landslide Early Warning</h1>"
-            "<p>Live rainfall + 16-day forecast + terrain, with models learned from past Maharashtra landslides</p></div>",
-            unsafe_allow_html=True)
 
-if not MODEL_FILE.exists():
-    st.markdown("<div class='card'><b>First run.</b> The models are trained from real data: NASA landslide catalogue "
-                "and news reports (2005-2025), ERA5 rainfall and terrain. This takes about 5 minutes, once.</div>",
+st.markdown("""
+<style>
+.msg {background: #ffffff; border-left: 6px solid var(--c, #f07c00); border-radius: 14px; padding: 14px 18px;
+    white-space: pre-wrap; word-wrap: break-word; line-height: 1.55; color: #1e3a8a; margin: 6px 0 8px;
+    box-shadow: 0 4px 14px rgba(14, 116, 144, .12); animation: fadeUp .45s ease both;}
+.msg .note {display: block; font-size: .8rem; color: #7c3aed; margin-bottom: 4px; font-weight: 600;}
+.login-card {max-width: 460px; margin: 4vh auto 0; background: rgba(255, 255, 255, .85); border-radius: 24px;
+    padding: 30px 34px 10px; box-shadow: 0 20px 50px rgba(30, 58, 138, .18); animation: fadeUp .6s ease both;}
+.login-card h1 {color: #6d28d9 !important; font-size: 1.8rem; margin: 0;}
+.pill {display: inline-block; padding: 3px 12px; border-radius: 999px; color: #fff !important; font-weight: 700;
+    font-size: .85rem;}
+</style>
+""", unsafe_allow_html=True)
+
+USERS_FILE = Path("users.json")
+HEAVY_MM = 64.5              # IMD "heavy rain" day
+WATCH = [                    # places checked automatically for warnings: (name, lat, lon)
+    ("Irshalwadi, Khalapur", 18.93, 73.225), ("Taliye, Mahad", 18.17, 73.55), ("Mahad town", 18.08, 73.42),
+    ("Poladpur", 17.98, 73.47), ("Malin, Ambegaon", 19.161, 73.688), ("Malshej Ghat", 19.33, 73.78),
+    ("Kasara Ghat", 19.63, 73.48), ("Lonavala - Khandala", 18.75, 73.41), ("Matheran", 18.98, 73.27),
+    ("Mahabaleshwar", 17.92, 73.66), ("Patan - Koyna", 17.40, 73.75), ("Khed, Ratnagiri", 17.72, 73.40),
+    ("Chiplun", 17.53, 73.52), ("Amba Ghat", 16.98, 73.80), ("Mumbai - Chembur hills", 19.05, 72.905),
+]
+
+
+# ============================================================== login
+def _hash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 100_000).hex()
+
+
+def load_users():
+    try:
+        return json.loads(USERS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def check_login(user, password):
+    try:                                           # accounts added in Streamlit secrets: [users] name = "password"
+        if user in st.secrets.get("users", {}) and st.secrets["users"][user] == password:
+            return True
+    except Exception:
+        pass
+    u = load_users().get(user)
+    return bool(u) and _hash(password, u["salt"]) == u["hash"]
+
+
+def login_page():
+    st.markdown("<style>section[data-testid='stSidebar'], [data-testid='stSidebarCollapsedControl'] {display: none;}</style>",
                 unsafe_allow_html=True)
-    if st.button("Start training", type="primary"):
-        bar = st.progress(0.0)
-        with st.status("Training ...", expanded=True) as box:
-            train(st.write, bar)
-            st.cache_data.clear()
-            box.update(label="Training finished", state="complete")
+    st.markdown("<div class='login-card'><h1>⛰️ Landslide Early Warning</h1>"
+                "<p>Maharashtra · live rainfall, forecast and landslide risk</p></div>", unsafe_allow_html=True)
+    _, mid, _ = st.columns([1, 1.3, 1])
+    with mid:
+        t_in, t_up = st.tabs(["Login", "Create account"])
+        with t_in:
+            with st.form("login"):
+                user = st.text_input("Username").strip().lower()
+                pw = st.text_input("Password", type="password")
+                if st.form_submit_button("Login", type="primary", width="stretch"):
+                    if check_login(user, pw):
+                        st.session_state.user = user
+                        st.rerun()
+                    else:
+                        st.error("Wrong username or password.")
+        with t_up:
+            with st.form("signup"):
+                name = st.text_input("Full name")
+                user = st.text_input("Choose a username").strip().lower()
+                pw = st.text_input("Choose a password", type="password")
+                pw2 = st.text_input("Repeat password", type="password")
+                if st.form_submit_button("Create account", type="primary", width="stretch"):
+                    users = load_users()
+                    if not user or len(pw) < 6:
+                        st.error("Username needed and password of at least 6 characters.")
+                    elif pw != pw2:
+                        st.error("Passwords do not match.")
+                    elif user in users:
+                        st.error("That username is taken.")
+                    else:
+                        salt = os.urandom(16).hex()
+                        users[user] = dict(name=name, salt=salt, hash=_hash(pw, salt))
+                        USERS_FILE.write_text(json.dumps(users))
+                        st.session_state.user = user
+                        st.rerun()
+
+
+# ============================================================== shared helpers
+def require_models():
+    if not MODEL_FILE.exists():
+        st.markdown("<div class='card'><b>First run.</b> The models are trained from real data: NASA landslide catalogue "
+                    "and news reports (2005-2025), ERA5 rainfall and terrain. This takes about 5 minutes, once.</div>",
+                    unsafe_allow_html=True)
+        if st.button("Start training", type="primary"):
+            bar = st.progress(0.0)
+            with st.status("Training ...", expanded=True) as box:
+                train(st.write, bar)
+                st.cache_data.clear()
+                box.update(label="Training finished", state="complete")
+            st.rerun()
+        st.stop()
+    M = joblib.load(MODEL_FILE)
+    if M.get("version") != 3:
+        MODEL_FILE.unlink()
         st.rerun()
-    st.stop()
+    return M
 
-M = joblib.load(MODEL_FILE)
-if M.get("version") != 3:          # models from an older version of the app: train again
-    MODEL_FILE.unlink()
-    st.rerun()
-if "loc" not in st.session_state:
-    st.session_state.loc = dict(name="Irshalwadi, Khalapur (Raigad)", lat=18.93, lon=73.225)
 
-with st.sidebar:
-    st.header("📍 Location")
-    how = st.radio("Choose by", ["Search village / town", "District", "Coordinates", "Click on map"])
-    if how == "Search village / town":
-        q = st.text_input("Name", placeholder="e.g. Mahabaleshwar, Malshej, Khed")
-        if q:
-            res = search_place(q)
-            if res:
-                labels = [f"{r['name']}, {r.get('admin3') or ''} {r.get('admin2') or ''}".strip(", ") for r in res]
-                i = st.selectbox("Results", range(len(res)), format_func=lambda k: labels[k])
-                if st.button("Use this place", type="primary"):
-                    st.session_state.loc = dict(name=labels[i], lat=res[i]["latitude"], lon=res[i]["longitude"])
-            else:
-                st.warning("Not found in Maharashtra.")
-    elif how == "District":
-        feats = districts()["features"]
-        names = sorted(f["properties"]["district"] for f in feats)
-        d = st.selectbox("District", names, index=names.index("Raigad"))
-        if st.button("Use this district", type="primary"):
-            p = shape(next(f["geometry"] for f in feats if f["properties"]["district"] == d)).representative_point()
-            st.session_state.loc = dict(name=f"{d} district", lat=p.y, lon=p.x)
-    elif how == "Coordinates":
-        la = st.number_input("Latitude", 15.6, 22.1, float(st.session_state.loc["lat"]), format="%.4f")
-        lo = st.number_input("Longitude", 72.6, 80.9, float(st.session_state.loc["lon"]), format="%.4f")
-        if st.button("Use coordinates", type="primary"):
-            if in_mh(la, lo):
-                st.session_state.loc = dict(name=f"{la:.4f}, {lo:.4f}", lat=la, lon=lo)
-            else:
-                st.error("Outside Maharashtra.")
+def worst_ahead(df, day, n=3):
+    ahead = df[df.index >= day].head(n)
+    return ahead.loc[ahead.level_idx.idxmax()]
+
+
+def message_card(text, level, key, note=""):
+    st.markdown(f"<div class='msg' style='--c:{COLORS[level]}'>"
+                + (f"<span class='note'>{note}</span>" if note else "") + f"{text}</div>", unsafe_allow_html=True)
+    st.link_button("📲 Send on WhatsApp", "https://wa.me/?text=" + quote(text), type="primary", key=key)
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner=False)
+def live_warnings(_M, day):
+    rows = []
+    for name, lat, lon in WATCH:
+        try:
+            df, s = assess(_M, lat, lon, rain_now(lat, lon))
+        except Exception:
+            continue
+        w = worst_ahead(df, pd.Timestamp(day))
+        text = (f"⚠️ LANDSLIDE {w.level.upper()} WARNING - {name}\n"
+                f"Expected: {w.name:%A %d %b %Y}\n"
+                f"Reason: {'; '.join(reasons(w, s))}.\n"
+                f"What to do: {ACTIONS[w.level]}")
+        rows.append(dict(place=name, level=w.level, level_idx=int(w.level_idx), date=w.name,
+                         rain_3d=float(w.r3), chance=float(w.p_trigger), text=text))
+    return pd.DataFrame(rows)
+
+
+def live_warnings_panel(M):
+    with st.spinner("Checking 15 landslide-prone places for warnings ..."):
+        lw = live_warnings(M, str(date.today()))
+    if lw.empty:
+        return
+    hot = lw[lw.level_idx >= 2].sort_values(["level_idx", "chance"], ascending=False)
+    if len(hot):
+        st.markdown(f"<div class='threat' style='background:linear-gradient(120deg,{COLORS[hot.level.iloc[0]]},"
+                    f"{COLORS[hot.level.iloc[0]]}bb)'><div class='t'>🚨 {len(hot)} automatic landslide warning(s) "
+                    f"for the next 3 days</div>{', '.join(hot.place)}</div>", unsafe_allow_html=True)
+        with st.expander("Open the warnings and send them on WhatsApp", expanded=True):
+            for i, r in enumerate(hot.itertuples()):
+                message_card(r.text, r.level, key=f"lw{i}", note=f"Automatic warning · {r.level}")
     else:
-        st.caption("Open the Map tab and click a place.")
-    st.divider()
-    movement = st.checkbox("Cracks / ground movement reported here", help="Raises the level by one step.")
-    replay_day = None
-    if st.toggle("Replay a past date"):
-        ex = st.selectbox("Known disaster", ["(pick a date)"] + list(EXAMPLES))
-        if ex in EXAMPLES:
-            la, lo, replay_day = EXAMPLES[ex]
-            st.session_state.loc = dict(name=ex.split(" - ")[0], lat=la, lon=lo)
-        else:
-            replay_day = str(st.date_input("Date", date(2023, 7, 19), min_value=date(1995, 1, 1), max_value=date.today()))
-    st.divider()
-    st.caption(f"Models trained on {M['info']['n_train']} landslides, {M['info'].get('years', '')}. "
-               f"Rain data: ERA5 + Open-Meteo forecast, updated every 3 hours.")
+        st.markdown("<div class='card'>✅ <b>No landslide threat</b> expected in the next 3 days at the 15 watched "
+                    "landslide-prone places. Warnings appear here automatically when the forecast changes.</div>",
+                    unsafe_allow_html=True)
+    with st.expander("Status of watched places"):
+        t = lw[["place", "level", "date", "rain_3d", "chance"]].copy()
+        t["date"] = t.date.dt.strftime("%a %d %b")
+        t["chance"] = (t.chance * 100).round(0)
+        st.dataframe(t.rename(columns={"rain_3d": "3-day rain (mm)", "chance": "trigger chance (%)"}).round(0)
+                     .style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else "",
+                                subset=["level"]), hide_index=True, width="stretch")
 
-loc = st.session_state.loc
-st.caption(f"📍 **{loc['name']}** · {district_of(loc['lat'], loc['lon'])} district · {loc['lat']:.4f}, {loc['lon']:.4f}"
-           + (f" · replay of **{pd.Timestamp(replay_day):%d %b %Y}**" if replay_day else ""))
 
-try:
-    with st.spinner("Getting rainfall, forecast and terrain ..."):
-        df, s = get_risk(M, loc["lat"], loc["lon"], movement, replay_day)
-except Exception as e:
-    st.error(str(e))
-    st.stop()
+# ============================================================== 2027 outlook
+OUTLOOK_YEARS = list(range(2016, 2026))
 
-t1, t2, t3, t4 = st.tabs(["🚦 Risk", "🌧️ Rainfall", "🗺️ Map", "📚 Accuracy & past landslides"])
 
-with t1:
-    today = pd.Timestamp(replay_day) if replay_day else pd.Timestamp(date.today())
-    now = df.loc[today]
-    ahead = df[df.index >= today].head(3)
-    worst = ahead.loc[ahead.level_idx.idxmax()]
-    c1, c2 = st.columns([1, 1.3])
+@st.cache_data(show_spinner=False)
+def district_points():
+    rng = np.random.default_rng(7)
+    rows = []
+    for f in districts()["features"]:
+        g = shape(f["geometry"])
+        c = g.representative_point()
+        minx, miny, maxx, maxy = g.bounds
+        sample = []
+        while len(sample) < 6:
+            x, y = rng.uniform(minx, maxx), rng.uniform(miny, maxy)
+            if g.contains(Point(x, y)):
+                sample.append((y, x))
+        rows.append(dict(district=f["properties"]["district"], lat=round(c.y, 2), lon=round(c.x, 2), sample=sample))
+    return pd.DataFrame(rows)
+
+
+def outlook_2027(M, progress=None):
+    """Learns from the last 10 monsoons in every district and projects 2027."""
+    out_file = Path("outlook_2027.joblib")
+    if out_file.exists():
+        return joblib.load(out_file)
+    pts = district_points()
+    n = len(pts)
+    # terrain: landslide-prone share of each district (6 sample points per district)
+    flat = [p for s in pts["sample"] for p in s]
+    terr = terrain([p[0] for p in flat], [p[1] for p in flat])
+    prob = M["susc_model"].predict_proba(terr[TERR_F].values)[:, 1].reshape(n, 6)
+    s_lvl = np.digitize(np.quantile(prob, 0.8, axis=1), M["susc_cut"])
+    # rain: one request per year for all districts (May-Sep)
+    series = {d: [] for d in pts.district}
+    for k, yr in enumerate(OUTLOOK_YEARS):
+        if progress:
+            progress(k / len(OUTLOOK_YEARS), f"Downloading monsoon {yr} for {n} districts ...")
+        js = fetch(ARCHIVE, dict(latitude=",".join(map(str, pts.lat)), longitude=",".join(map(str, pts.lon)),
+                                 start_date=f"{yr}-05-01", end_date=f"{yr}-09-30", daily="precipitation_sum",
+                                 timezone=TZ), weight=n * 153 / 14)
+        js = js if isinstance(js, list) else [js]
+        for d, j in zip(pts.district, js):
+            series[d].append(pd.Series(j["daily"]["precipitation_sum"], index=pd.to_datetime(j["daily"]["time"]),
+                                       dtype=float).fillna(0))
+    hist = landslides()
+    hist_d = pd.Series([district_of(a, b) for a, b in zip(hist.lat, hist.lon)]).value_counts()
+    yearly, monthly, rows = [], [], []
+    for (d, s_list), lvl in zip(series.items(), s_lvl):
+        tot, heavy, threat = [], [], []
+        for yr, r in zip(OUTLOOK_YEARS, s_list):
+            feat = rain_features(r)
+            level = np.clip(np.digitize(M["rain_model"].predict_proba(logx(feat))[:, 1], M["rain_cut"]) + lvl - 2, 0, 3)
+            m = r.index.month >= 6
+            tot.append(r[m].sum()); heavy.append(int((r[m] >= HEAVY_MM).sum())); threat.append(int((level[m] >= 2).sum()))
+            yearly.append(dict(district=d, year=yr, rain=r[m].sum(), heavy_days=heavy[-1], threat_days=threat[-1]))
+            for mo in (6, 7, 8, 9):
+                mm = r.index.month == mo
+                monthly.append(dict(district=d, year=yr, month=mo, heavy=bool((r[mm] >= HEAVY_MM).any()),
+                                    threat=bool((level[mm] >= 2).any())))
+        tot, heavy, threat = map(np.array, (tot, heavy, threat))
+        yrs = np.array(OUTLOOK_YEARS)
+        slope, icpt = np.polyfit(yrs, tot, 1)
+        proj = max(slope * 2027 + icpt, 0)
+        sd = max(np.std(tot - (slope * yrs + icpt), ddof=2), 1)
+        mean = tot.mean()
+        p_heavy = 1 - stats.norm.cdf(1.1 * mean, proj, sd)
+        p_low = stats.norm.cdf(0.9 * mean, proj, sd)
+        lam = threat.mean()
+        rows.append(dict(district=d, expected_rain=proj, avg_rain=mean, trend_mm_per_year=slope,
+                         p_heavy=p_heavy, p_low=p_low, p_normal=max(0, 1 - p_heavy - p_low),
+                         heavy_days=max(np.polyval(np.polyfit(yrs, heavy, 1), 2027), 0),
+                         landslide_chance=1 - np.exp(-lam), threat_days=lam,
+                         susceptibility=SUSC[int(lvl)], past_landslides=int(hist_d.get(d, 0))))
+    out = pd.DataFrame(rows)
+    out["risk"] = pd.cut(out.landslide_chance, [-1, .2, .5, .8, 2], labels=["Low", "Moderate", "High", "Very high"])
+    res = dict(table=out, yearly=pd.DataFrame(yearly), monthly=pd.DataFrame(monthly))
+    joblib.dump(res, out_file)
+    if progress:
+        progress(1.0, "Done")
+    return res
+
+
+RISK_COLORS = {"Low": "#2e9e44", "Moderate": "#e6b800", "High": "#f07c00", "Very high": "#d62020"}
+
+
+def prediction_page():
+    st.markdown("<div class='hero'><h1>🔮 2027 Monsoon & Landslide Outlook</h1>"
+                "<p>Chances of heavy or low rain and of landslide-threat days in every district of Maharashtra</p></div>",
+                unsafe_allow_html=True)
+    M = require_models()
+    if not Path("outlook_2027.joblib").exists():
+        st.markdown("<div class='card'>The outlook is built from the last 10 monsoons (2016-2025) in all 35 districts. "
+                    "The first time it downloads the rainfall and takes about 7-8 minutes; after that it opens "
+                    "instantly.</div>", unsafe_allow_html=True)
+        if not st.button("Build the 2027 outlook", type="primary"):
+            st.stop()
+        bar = st.progress(0.0, "Starting ...")
+        outlook_2027(M, progress=lambda f, t: bar.progress(min(f, 1.0), t))
+        st.rerun()
+    res = outlook_2027(M)
+    tb, yearly, monthly = res["table"], res["yearly"], res["monthly"]
+
+    top = tb.sort_values("landslide_chance", ascending=False)
+    a, b, c, d = st.columns(4)
+    a.metric("Districts at high / very high risk", int(tb.risk.isin(["High", "Very high"]).sum()))
+    b.metric("Most at risk", top.district.iloc[0])
+    c.metric("Wettest expected", tb.sort_values("expected_rain").district.iloc[-1])
+    d.metric("Highest heavy-monsoon chance", tb.sort_values("p_heavy").district.iloc[-1])
+
+    view = st.radio("Show on map", ["Landslide chance 2027", "Heavy monsoon chance", "Expected monsoon rain"],
+                    horizontal=True)
+    col, label, fmt = {"Landslide chance 2027": ("landslide_chance", "chance of landslide-threat days", "{:.0%}"),
+                       "Heavy monsoon chance": ("p_heavy", "chance of a heavy monsoon (>110% of normal)", "{:.0%}"),
+                       "Expected monsoon rain": ("expected_rain", "expected June-September rain (mm)", "{:,.0f} mm")}[view]
+    import branca.colormap as cm
+    vals = tb.set_index("district")[col]
+    scale = cm.LinearColormap(["#dbeafe", "#a78bfa", "#7c3aed", "#d62020"] if col != "expected_rain"
+                              else ["#e0f2fe", "#60a5fa", "#1e3a8a"], vmin=float(vals.min()), vmax=float(vals.max()),
+                              caption=label)
+    m = folium.Map(location=[19.0, 76.5], zoom_start=6, tiles="CartoDB positron")
+    gj = districts()
+    for ft in gj["features"]:
+        dd = ft["properties"]["district"]
+        ft["properties"]["value"] = fmt.format(vals.get(dd, 0))
+    folium.GeoJson(gj, style_function=lambda ft: dict(fillColor=scale(vals.get(ft["properties"]["district"], 0)),
+                                                       color="#1e3a8a", weight=0.7, fillOpacity=0.75),
+                   tooltip=folium.GeoJsonTooltip(["district", "value"], aliases=["District", view])).add_to(m)
+    scale.add_to(m)
+    st_folium(m, height=520, use_container_width=True, returned_objects=[], key="outlook_map")
+
+    st.subheader("District outlook for 2027")
+    show = tb.sort_values("landslide_chance", ascending=False)[
+        ["district", "risk", "landslide_chance", "p_heavy", "p_normal", "p_low", "expected_rain", "heavy_days",
+         "past_landslides"]].copy()
+    for k in ("landslide_chance", "p_heavy", "p_normal", "p_low"):
+        show[k] = (show[k] * 100).round(0)
+    show.columns = ["District", "Landslide risk", "Landslide chance %", "Heavy rain %", "Normal %", "Low rain %",
+                    "Expected rain (mm)", "Heavy-rain days", "Past landslides"]
+    st.dataframe(show.round(0).style.map(lambda v: f"background-color:{RISK_COLORS[v]};color:white"
+                                         if v in RISK_COLORS else "", subset=["Landslide risk"]),
+                 hide_index=True, width="stretch", height=420)
+
+    st.subheader("Look at one district")
+    dist = st.selectbox("District", top.district.tolist())
+    r = tb.set_index("district").loc[dist]
+    a, b, c, d = st.columns(4)
+    a.metric("Landslide chance 2027", f"{r.landslide_chance:.0%}", r.risk, delta_color="off")
+    b.metric("Expected monsoon rain", f"{r.expected_rain:,.0f} mm", f"{r.trend_mm_per_year:+.0f} mm / year trend")
+    c.metric("Heavy / normal / low", f"{r.p_heavy:.0%} / {r.p_normal:.0%} / {r.p_low:.0%}")
+    d.metric("Heavy-rain days expected", f"{r.heavy_days:.0f}")
+    y = yearly[yearly.district == dist]
+    proj = pd.DataFrame(dict(year=[2027], rain=[r.expected_rain], kind=["2027 projection"]))
+    bars = alt.Chart(y.assign(kind="observed")).mark_bar(color="#60a5fa", cornerRadiusTopLeft=4,
+                                                          cornerRadiusTopRight=4).encode(
+        x=alt.X("year:O", title=None), y=alt.Y("rain:Q", title="June-September rain (mm)"),
+        tooltip=["year", alt.Tooltip("rain:Q", format=",.0f"), "heavy_days", "threat_days"])
+    pt = alt.Chart(proj).mark_bar(color="#7c3aed", cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+        x="year:O", y="rain:Q", tooltip=["kind", alt.Tooltip("rain:Q", format=",.0f")])
+    mo = monthly[monthly.district == dist].groupby("month")[["heavy", "threat"]].mean().reset_index()
+    mo["month"] = mo.month.map({6: "June", 7: "July", 8: "August", 9: "September"})
+    mo = mo.melt("month", var_name="what", value_name="chance")
+    mo["what"] = mo.what.map({"heavy": "heavy-rain day", "threat": "landslide-threat day"})
+    c1, c2 = st.columns(2)
     with c1:
-        st.markdown(f"<div class='level {now.level}' style='background:linear-gradient(135deg,{COLORS[now.level]},"
-                    f"{COLORS[now.level]}cc)'><div>Today · {today:%d %b %Y}</div><div class='big'>{now.level}</div>"
-                    f"<div>{ACTIONS[now.level]}</div></div>", unsafe_allow_html=True)
-        why = "".join(f"<li>{r}</li>" for r in reasons(now, s)) + ("<li>ground movement reported</li>" if movement else "")
-        st.markdown(f"<div class='card' style='margin-top:14px'><b>Why</b><ul style='margin:6px 0 0'>{why}</ul></div>",
-                    unsafe_allow_html=True)
+        st.altair_chart(chart_style((bars + pt).properties(height=280, title=f"{dist}: monsoon rain, 2016-2027")),
+                        width="stretch")
     with c2:
-        a, b, c, d = st.columns(4)
-        a.metric("Last 3 days", f"{now.r3:.0f} mm")
-        b.metric("Last 30 days", f"{now.r30:.0f} mm")
-        c.metric("Next 3 days", f"{df[df.index > today].head(3).rain_mm.sum():.0f} mm")
-        d.metric("Susceptibility", SUSC[int(s.level)].title())
-        a, b, c = st.columns(3)
-        a.metric("Elevation", f"{s.elevation:.0f} m")
-        b.metric("Average slope (±1 km)", f"{s.slope_mean:.0f}°")
-        c.metric("Relief (±1 km)", f"{s.relief:.0f} m")
-        st.markdown(f"<div class='card'><b>Highest level in the next 3 days: "
-                    f"<span style='color:{COLORS[worst.level]}'>{worst.level}</span></b> ({worst.name:%a %d %b})</div>",
-                    unsafe_allow_html=True)
-    show = df[df.index >= today - pd.Timedelta(days=21)].reset_index(names="date")
-    show["part"] = np.where(show.date > today, "forecast", "observed")
-    chart = alt.Chart(show).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
-        x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Daily rain (mm)"),
-        color=alt.Color("level:N", scale=alt.Scale(domain=LEVELS, range=list(COLORS.values()))),
-        opacity=alt.condition(alt.datum.part == "forecast", alt.value(0.5), alt.value(1)),
-        tooltip=["date:T", "rain_mm:Q", "level:N", alt.Tooltip("p_trigger:Q", format=".0%")])
-    st.altair_chart(chart_style(chart.properties(height=260, title="Last 3 weeks and coming days (faded = forecast)")),
-                    width="stretch")
-    if worst.level_idx >= 2:
-        text = (f"LANDSLIDE {worst.level.upper()} ALERT - {loc['name']} - {worst.name:%d %b %Y}\n"
-                f"Reason: {'; '.join(reasons(worst, s))}.\nWhat to do: {ACTIONS[worst.level]}")
-        st.warning("Alert message ready")
-        st.code(text, language=None)
-        a, b = st.columns(2)
-        a.link_button("Send on WhatsApp", "https://wa.me/?text=" + quote(text), width="stretch")
-        b.link_button("Send as SMS", "sms:?body=" + quote(text), width="stretch")
+        st.altair_chart(chart_style(alt.Chart(mo).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+            x=alt.X("month:N", sort=["June", "July", "August", "September"], title=None),
+            xOffset="what:N", y=alt.Y("chance:Q", axis=alt.Axis(format="%"), title="Chance in 2027"),
+            color=alt.Color("what:N", scale=alt.Scale(range=["#60a5fa", "#d62020"]), title=None),
+            tooltip=["month", "what", alt.Tooltip("chance:Q", format=".0%")]).properties(
+            height=280, title="Chance by month")), width="stretch")
+    text = (f"2027 MONSOON OUTLOOK - {dist} district\n"
+            f"Landslide risk: {r.risk} ({r.landslide_chance:.0%} chance of landslide-threat days)\n"
+            f"Rain: {r.p_heavy:.0%} chance heavy, {r.p_normal:.0%} normal, {r.p_low:.0%} low; "
+            f"expected {r.expected_rain:,.0f} mm in June-September.\n"
+            f"Riskiest months: " + ", ".join(mo[mo.what == "landslide-threat day"].sort_values("chance").month.tail(2)[::-1]))
+    message_card(text, {"Low": "Green", "Moderate": "Yellow", "High": "Orange", "Very high": "Red"}[r.risk],
+                 key="outlook_msg", note="Outlook summary")
+    st.caption("How it works: for every district the rainfall of the last 10 monsoons (ERA5) is run through the same "
+               "landslide model as the main page, on its most landslide-prone terrain. Expected rain uses the 10-year "
+               "trend; heavy/low chances assume the year-to-year spread stays the same; landslide chance is the "
+               "chance of at least one Orange or Red day (Poisson). This is a statistical outlook from past data, "
+               "not a weather forecast.")
 
-with t2:
-    if replay_day:
-        st.info("Rainfall forecast is for today; switch off replay to see it.")
-    else:
-        fc = df[df.index > pd.Timestamp(date.today())].reset_index(names="date")
-        st.subheader("Next 16 days - weather model forecast")
-        st.altair_chart(chart_style(alt.Chart(fc).mark_bar(color="#0284c7", cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
-                        .encode(x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Rain (mm)"),
-                                tooltip=["date:T", "rain_mm:Q", "chance:Q"]).properties(height=230)), width="stretch")
-        a, b = st.columns(2)
-        a.metric("Forecast, next 7 days", f"{fc.head(7).rain_mm.sum():.0f} mm")
-        b.metric("Forecast, next 16 days", f"{fc.rain_mm.sum():.0f} mm")
-        st.subheader("Prediction from past data (machine learning)")
-        if st.button("Train rainfall model for this place (2010 to last week)", type="primary"):
-            with st.spinner("Downloading rain history and training ..."):
-                nxt7, normal, skill, curve, monthly = get_rain_ml(loc["lat"], loc["lon"], df[["rain_mm"]])
-            a, b = st.columns(2)
-            a.metric("Predicted rain, next 7 days", f"{nxt7:.0f} mm", f"{nxt7 - normal:+.0f} mm vs normal")
-            b.metric("Normal for this week", f"{normal:.0f} mm")
-            st.markdown(f"<div class='card'>Tested on 2022 to now (never seen in training): average error "
-                        f"<b>{skill['mae']:.0f} mm</b> per week vs <b>{skill['mae_normal']:.0f} mm</b> for the normal "
-                        f"guess, <b>{(1 - skill['mae'] / skill['mae_normal']) * 100:.0f}% better</b>.</div>",
+
+
+# ============================================================== main page
+def home_page():
+    st.markdown("<div class='hero'><h1>⛰️ Maharashtra Landslide Early Warning</h1>"
+                "<p>Live rainfall + 16-day forecast + terrain, with models learned from past Maharashtra landslides</p></div>",
+                unsafe_allow_html=True)
+
+    M = require_models()
+    live_warnings_panel(M)
+    if "loc" not in st.session_state:
+        st.session_state.loc = dict(name="Irshalwadi, Khalapur (Raigad)", lat=18.93, lon=73.225)
+
+    with st.sidebar:
+        st.header("📍 Location")
+        how = st.radio("Choose by", ["Search village / town", "District", "Coordinates", "Click on map"])
+        if how == "Search village / town":
+            q = st.text_input("Name", placeholder="e.g. Mahabaleshwar, Malshej, Khed")
+            if q:
+                res = search_place(q)
+                if res:
+                    labels = [f"{r['name']}, {r.get('admin3') or ''} {r.get('admin2') or ''}".strip(", ") for r in res]
+                    i = st.selectbox("Results", range(len(res)), format_func=lambda k: labels[k])
+                    if st.button("Use this place", type="primary"):
+                        st.session_state.loc = dict(name=labels[i], lat=res[i]["latitude"], lon=res[i]["longitude"])
+                else:
+                    st.warning("Not found in Maharashtra.")
+        elif how == "District":
+            feats = districts()["features"]
+            names = sorted(f["properties"]["district"] for f in feats)
+            d = st.selectbox("District", names, index=names.index("Raigad"))
+            if st.button("Use this district", type="primary"):
+                p = shape(next(f["geometry"] for f in feats if f["properties"]["district"] == d)).representative_point()
+                st.session_state.loc = dict(name=f"{d} district", lat=p.y, lon=p.x)
+        elif how == "Coordinates":
+            la = st.number_input("Latitude", 15.6, 22.1, float(st.session_state.loc["lat"]), format="%.4f")
+            lo = st.number_input("Longitude", 72.6, 80.9, float(st.session_state.loc["lon"]), format="%.4f")
+            if st.button("Use coordinates", type="primary"):
+                if in_mh(la, lo):
+                    st.session_state.loc = dict(name=f"{la:.4f}, {lo:.4f}", lat=la, lon=lo)
+                else:
+                    st.error("Outside Maharashtra.")
+        else:
+            st.caption("Open the Map tab and click a place.")
+        st.divider()
+        movement = st.checkbox("Cracks / ground movement reported here", help="Raises the level by one step.")
+        replay_day = None
+        if st.toggle("Replay a past date"):
+            ex = st.selectbox("Known disaster", ["(pick a date)"] + list(EXAMPLES))
+            if ex in EXAMPLES:
+                la, lo, replay_day = EXAMPLES[ex]
+                st.session_state.loc = dict(name=ex.split(" - ")[0], lat=la, lon=lo)
+            else:
+                replay_day = str(st.date_input("Date", date(2023, 7, 19), min_value=date(1995, 1, 1), max_value=date.today()))
+        st.divider()
+        st.caption(f"Models trained on {M['info']['n_train']} landslides, {M['info'].get('years', '')}. "
+                   f"Rain data: ERA5 + Open-Meteo forecast, updated every 3 hours.")
+
+    loc = st.session_state.loc
+    st.caption(f"📍 **{loc['name']}** · {district_of(loc['lat'], loc['lon'])} district · {loc['lat']:.4f}, {loc['lon']:.4f}"
+               + (f" · replay of **{pd.Timestamp(replay_day):%d %b %Y}**" if replay_day else ""))
+
+    try:
+        with st.spinner("Getting rainfall, forecast and terrain ..."):
+            df, s = get_risk(M, loc["lat"], loc["lon"], movement, replay_day)
+    except Exception as e:
+        st.error(str(e))
+        st.stop()
+
+    t1, t2, t3, t4 = st.tabs(["🚦 Risk", "🌧️ Rainfall", "🗺️ Map", "📚 Accuracy & past landslides"])
+
+    with t1:
+        today = pd.Timestamp(replay_day) if replay_day else pd.Timestamp(date.today())
+        now = df.loc[today]
+        ahead = df[df.index >= today].head(3)
+        worst = ahead.loc[ahead.level_idx.idxmax()]
+        c1, c2 = st.columns([1, 1.3])
+        with c1:
+            st.markdown(f"<div class='level {now.level}' style='background:linear-gradient(135deg,{COLORS[now.level]},"
+                        f"{COLORS[now.level]}cc)'><div>Today · {today:%d %b %Y}</div><div class='big'>{now.level}</div>"
+                        f"<div>{ACTIONS[now.level]}</div></div>", unsafe_allow_html=True)
+            why = "".join(f"<li>{r}</li>" for r in reasons(now, s)) + ("<li>ground movement reported</li>" if movement else "")
+            st.markdown(f"<div class='card' style='margin-top:14px'><b>Why</b><ul style='margin:6px 0 0'>{why}</ul></div>",
                         unsafe_allow_html=True)
-            cv = curve.tail(400).reset_index(names="date").melt("date", var_name="series", value_name="mm")
-            st.altair_chart(chart_style(alt.Chart(cv).mark_line().encode(
-                x=alt.X("date:T", title=None), y=alt.Y("mm:Q", title="Next-7-day rain (mm)"),
-                color=alt.Color("series:N", scale=alt.Scale(range=["#64748b", "#0284c7", "#f97316"])))
-                .properties(height=250, title="Actual vs predicted next-7-day rain")), width="stretch")
-            monthly.columns = [pd.Timestamp(2000, m, 1).strftime("%b") for m in monthly.columns]
-            monthly.index = monthly.index.astype(str)
-            st.dataframe(monthly.round(0), width="stretch")
+        with c2:
+            a, b, c, d = st.columns(4)
+            a.metric("Last 3 days", f"{now.r3:.0f} mm")
+            b.metric("Last 30 days", f"{now.r30:.0f} mm")
+            c.metric("Next 3 days", f"{df[df.index > today].head(3).rain_mm.sum():.0f} mm")
+            d.metric("Susceptibility", SUSC[int(s.level)].title())
+            a, b, c = st.columns(3)
+            a.metric("Elevation", f"{s.elevation:.0f} m")
+            b.metric("Average slope (±1 km)", f"{s.slope_mean:.0f}°")
+            c.metric("Relief (±1 km)", f"{s.relief:.0f} m")
+            st.markdown(f"<div class='card'><b>Highest level in the next 3 days: "
+                        f"<span style='color:{COLORS[worst.level]}'>{worst.level}</span></b> ({worst.name:%a %d %b})</div>",
+                        unsafe_allow_html=True)
+        show = df[df.index >= today - pd.Timedelta(days=21)].reset_index(names="date")
+        show["part"] = np.where(show.date > today, "forecast", "observed")
+        chart = alt.Chart(show).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+            x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Daily rain (mm)"),
+            color=alt.Color("level:N", scale=alt.Scale(domain=LEVELS, range=list(COLORS.values()))),
+            opacity=alt.condition(alt.datum.part == "forecast", alt.value(0.5), alt.value(1)),
+            tooltip=["date:T", "rain_mm:Q", "level:N", alt.Tooltip("p_trigger:Q", format=".0%")])
+        st.altair_chart(chart_style(chart.properties(height=260, title="Last 3 weeks and coming days (faded = forecast)")),
+                        width="stretch")
+        if worst.level_idx >= 2:
+            text = (f"LANDSLIDE {worst.level.upper()} ALERT - {loc['name']} - {worst.name:%d %b %Y}\n"
+                    f"Reason: {'; '.join(reasons(worst, s))}.\nWhat to do: {ACTIONS[worst.level]}")
+            message_card(text, worst.level, key="loc_msg",
+                         note="Replay of a past date" if replay_day else "Generated automatically from today's forecast")
 
-with t3:
-    m = folium.Map(location=[19.0, 76.5], zoom_start=6)
-    folium.GeoJson(districts(), style_function=lambda f: dict(color="#555", weight=1, fillOpacity=0),
-                   tooltip=folium.GeoJsonTooltip(["district"])).add_to(m)
-    for e in landslides().itertuples():
-        folium.CircleMarker([e.lat, e.lon], radius=4, color="#8b0000", fill=True,
-                            tooltip=f"{e.date:%d %b %Y} - {e.place}").add_to(m)
-    folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"]).add_to(m)
-    st.caption("Red dots = past landslides. Click anywhere in Maharashtra to check that place.")
-    res = st_folium(m, height=550, use_container_width=True, returned_objects=["last_clicked"], key="map")
-    click = (res or {}).get("last_clicked")
-    if click and click != st.session_state.get("last_click"):
-        st.session_state.last_click = click
-        if in_mh(click["lat"], click["lng"]):
-            st.session_state.loc = dict(name=f"Map point {click['lat']:.3f}, {click['lng']:.3f}", lat=click["lat"], lon=click["lng"])
+    with t2:
+        if replay_day:
+            st.info("Rainfall forecast is for today; switch off replay to see it.")
+        else:
+            fc = df[df.index > pd.Timestamp(date.today())].reset_index(names="date")
+            st.subheader("Next 16 days - weather model forecast")
+            st.altair_chart(chart_style(alt.Chart(fc).mark_bar(color="#0284c7", cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+                            .encode(x=alt.X("date:T", title=None), y=alt.Y("rain_mm:Q", title="Rain (mm)"),
+                                    tooltip=["date:T", "rain_mm:Q", "chance:Q"]).properties(height=230)), width="stretch")
+            a, b = st.columns(2)
+            a.metric("Forecast, next 7 days", f"{fc.head(7).rain_mm.sum():.0f} mm")
+            b.metric("Forecast, next 16 days", f"{fc.rain_mm.sum():.0f} mm")
+            st.subheader("Prediction from past data (machine learning)")
+            if st.button("Train rainfall model for this place (2010 to last week)", type="primary"):
+                with st.spinner("Downloading rain history and training ..."):
+                    nxt7, normal, skill, curve, monthly = get_rain_ml(loc["lat"], loc["lon"], df[["rain_mm"]])
+                a, b = st.columns(2)
+                a.metric("Predicted rain, next 7 days", f"{nxt7:.0f} mm", f"{nxt7 - normal:+.0f} mm vs normal")
+                b.metric("Normal for this week", f"{normal:.0f} mm")
+                st.markdown(f"<div class='card'>Tested on 2022 to now (never seen in training): average error "
+                            f"<b>{skill['mae']:.0f} mm</b> per week vs <b>{skill['mae_normal']:.0f} mm</b> for the normal "
+                            f"guess, <b>{(1 - skill['mae'] / skill['mae_normal']) * 100:.0f}% better</b>.</div>",
+                            unsafe_allow_html=True)
+                cv = curve.tail(400).reset_index(names="date").melt("date", var_name="series", value_name="mm")
+                st.altair_chart(chart_style(alt.Chart(cv).mark_line().encode(
+                    x=alt.X("date:T", title=None), y=alt.Y("mm:Q", title="Next-7-day rain (mm)"),
+                    color=alt.Color("series:N", scale=alt.Scale(range=["#64748b", "#0284c7", "#f97316"])))
+                    .properties(height=250, title="Actual vs predicted next-7-day rain")), width="stretch")
+                monthly.columns = [pd.Timestamp(2000, m, 1).strftime("%b") for m in monthly.columns]
+                monthly.index = monthly.index.astype(str)
+                st.dataframe(monthly.round(0), width="stretch")
+
+    with t3:
+        m = folium.Map(location=[19.0, 76.5], zoom_start=6)
+        folium.GeoJson(districts(), style_function=lambda f: dict(color="#555", weight=1, fillOpacity=0),
+                       tooltip=folium.GeoJsonTooltip(["district"])).add_to(m)
+        for e in landslides().itertuples():
+            folium.CircleMarker([e.lat, e.lon], radius=4, color="#8b0000", fill=True,
+                                tooltip=f"{e.date:%d %b %Y} - {e.place}").add_to(m)
+        folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"]).add_to(m)
+        st.caption("Red dots = past landslides. Click anywhere in Maharashtra to check that place.")
+        res = st_folium(m, height=550, use_container_width=True, returned_objects=["last_clicked"], key="map")
+        click = (res or {}).get("last_clicked")
+        if click and click != st.session_state.get("last_click"):
+            st.session_state.last_click = click
+            if in_mh(click["lat"], click["lng"]):
+                st.session_state.loc = dict(name=f"Map point {click['lat']:.3f}, {click['lng']:.3f}", lat=click["lat"], lon=click["lng"])
+                st.rerun()
+
+    with t4:
+        info = M["info"]
+        a, b, c = st.columns(3)
+        a.metric("Rain model AUC, all years (leave-one-year-out)", f"{info['cv_auc']:.2f}")
+        b.metric("Test on 2021-2025 (model trained up to 2020)", f"{info['test_auc']:.2f}" if info["test_auc"] else "-")
+        c.metric(f"Susceptibility AUC ({info['susc'][0]})", f"{info['susc'][1][info['susc'][0]]:.2f}")
+        rows = "".join(f"<tr><td><b style='color:{COLORS[l]}'>{l}</b></td><td>{info['caught'][l]:.0f}%</td>"
+                       f"<td>{info['flagged'][l]:.0f}%</td></tr>" for l in LEVELS[1:])
+        st.markdown(f"<div class='card'>Final models use <b>all {info['n_train']} landslide days ({info.get('years', '')})</b> "
+                    f"and {info['n_days']:,} normal days. Rain levels are set so few normal monsoon days are flagged:"
+                    f"<table style='margin-top:8px;width:100%'><tr><th>Rain level</th><th>Past landslide days caught</th>"
+                    f"<th>Normal monsoon days flagged</th></tr>{rows}</table>"
+                    f"<div style='margin-top:8px'>Rainfall threshold (5%): <b>E = {info['ed'][0]:.0f} × D^{info['ed'][1]:.2f}</b></div></div>",
+                    unsafe_allow_html=True)
+        st.subheader("Landslides 2021-2025")
+        st.dataframe(M["backtest"].style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else ""),
+                     hide_index=True, width="stretch")
+        st.subheader("All past landslides")
+        st.dataframe(landslides().sort_values("date", ascending=False), hide_index=True, width="stretch", height=300)
+        if st.button("Retrain models"):
+            MODEL_FILE.unlink()
+            st.cache_data.clear()
             st.rerun()
 
-with t4:
-    info = M["info"]
-    a, b, c = st.columns(3)
-    a.metric("Rain model AUC, all years (leave-one-year-out)", f"{info['cv_auc']:.2f}")
-    b.metric("Test on 2021-2025 (model trained up to 2020)", f"{info['test_auc']:.2f}" if info["test_auc"] else "-")
-    c.metric(f"Susceptibility AUC ({info['susc'][0]})", f"{info['susc'][1][info['susc'][0]]:.2f}")
-    rows = "".join(f"<tr><td><b style='color:{COLORS[l]}'>{l}</b></td><td>{info['caught'][l]:.0f}%</td>"
-                   f"<td>{info['flagged'][l]:.0f}%</td></tr>" for l in LEVELS[1:])
-    st.markdown(f"<div class='card'>Final models use <b>all {info['n_train']} landslide days ({info.get('years', '')})</b> "
-                f"and {info['n_days']:,} normal days. Rain levels are set so few normal monsoon days are flagged:"
-                f"<table style='margin-top:8px;width:100%'><tr><th>Rain level</th><th>Past landslide days caught</th>"
-                f"<th>Normal monsoon days flagged</th></tr>{rows}</table>"
-                f"<div style='margin-top:8px'>Rainfall threshold (5%): <b>E = {info['ed'][0]:.0f} × D^{info['ed'][1]:.2f}</b></div></div>",
-                unsafe_allow_html=True)
-    st.subheader("Landslides 2021-2025")
-    st.dataframe(M["backtest"].style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else ""),
-                 hide_index=True, width="stretch")
-    st.subheader("All past landslides")
-    st.dataframe(landslides().sort_values("date", ascending=False), hide_index=True, width="stretch", height=300)
-    if st.button("Retrain models"):
-        MODEL_FILE.unlink()
-        st.cache_data.clear()
+
+# ============================================================== pages
+if "user" not in st.session_state:
+    login_page()
+    st.stop()
+
+with st.sidebar:
+    st.markdown(f"👤 Logged in as **{st.session_state.user}**")
+    if st.button("Log out"):
+        del st.session_state["user"]
         st.rerun()
+
+nav = st.navigation([st.Page(home_page, title="Live warning", icon="🚦", default=True),
+                     st.Page(prediction_page, title="2027 Prediction", icon="🔮")])
+nav.run()
