@@ -433,32 +433,6 @@ def rain_ml(lat, lon, recent):
     return nxt7, float(X.normal.iloc[-1]), skill, curve, monthly
 
 
-@st.cache_data(ttl=3 * 3600, show_spinner=False)
-def state_risk(_M, step=0.4):
-    """Today's level on a ~45 km grid over Maharashtra (one Open-Meteo request for all points)."""
-    pts = [(la, lo) for la in np.arange(15.8, 22.1, step) for lo in np.arange(72.8, 80.9, step) if in_mh(la, lo)]
-    lats, lons = [round(p[0], 2) for p in pts], [round(p[1], 2) for p in pts]
-    js = fetch(FORECAST, dict(latitude=",".join(map(str, lats)), longitude=",".join(map(str, lons)), past_days=31,
-                              forecast_days=3, daily="precipitation_sum", timezone=TZ),
-               max_age=3 * 3600, weight=len(pts) * 34 / 14)
-    js = js if isinstance(js, list) else [js]
-    terr = terrain(lats, lons)
-    s_lvl = np.digitize(_M["susc_model"].predict_proba(terr[TERR_F].values)[:, 1], _M["susc_cut"])
-    today = pd.Timestamp(date.today())
-    rows = []
-    for k, d in enumerate(js):
-        rain = pd.Series(d["daily"]["precipitation_sum"], index=pd.to_datetime(d["daily"]["time"]), dtype=float).fillna(0)
-        f = rain_features(rain)
-        p = _M["rain_model"].predict_proba(logx(f))[:, 1]
-        r_lvl = np.digitize(p, _M["rain_cut"])
-        lvl = np.clip(r_lvl + s_lvl[k] - 2, 0, 3)[f.index >= today]
-        rows.append(dict(lat=lats[k], lon=lons[k], level_idx=int(lvl.max()), rain_3d=float(rain[rain.index >= today].sum()),
-                         district=district_of(lats[k], lons[k])))
-    out = pd.DataFrame(rows)
-    out["level"] = out.level_idx.map(dict(enumerate(LEVELS)))
-    return out
-
-
 # ============================================================== look and feel
 CSS = """
 <style>
@@ -674,48 +648,21 @@ with t2:
             st.dataframe(monthly.round(0), width="stretch")
 
 with t3:
-    from folium.plugins import HeatMap
-    layer = st.radio("Heat map", ["Today's landslide risk (whole state)", "Where past landslides happened"],
-                     horizontal=True)
-    m = folium.Map(location=[18.9, 76.2], zoom_start=6, tiles="CartoDB positron")
-    folium.GeoJson(districts(), name="Districts",
-                   style_function=lambda f: dict(color="#0369a1", weight=0.8, fillOpacity=0),
+    m = folium.Map(location=[19.0, 76.5], zoom_start=6)
+    folium.GeoJson(districts(), style_function=lambda f: dict(color="#555", weight=1, fillOpacity=0),
                    tooltip=folium.GeoJsonTooltip(["district"])).add_to(m)
-    grid = None
-    if layer.startswith("Today"):
-        try:
-            with st.spinner("Checking ~180 places across Maharashtra (first time ~30 s) ..."):
-                grid = state_risk(M)
-            HeatMap([[r.lat, r.lon, 0.15 + r.level_idx / 3] for r in grid.itertuples()], name="Risk today",
-                    radius=38, blur=30, min_opacity=0.35, max_zoom=8,
-                    gradient={0.2: "#2e9e44", 0.45: "#e6b800", 0.7: "#f07c00", 1.0: "#d62020"}).add_to(m)
-        except Exception as e:
-            st.error(f"Could not build the risk map: {e}")
-    else:
-        ls = landslides()
-        HeatMap(ls[["lat", "lon"]].values.tolist(), name="Past landslides", radius=22, blur=18, min_opacity=0.3,
-                gradient={0.2: "#38bdf8", 0.5: "#f59e0b", 0.8: "#ef4444", 1.0: "#7f1d1d"}).add_to(m)
-        for e in ls.itertuples():
-            folium.CircleMarker([e.lat, e.lon], radius=3, color="#7f1d1d", fill=True, weight=1,
-                                tooltip=f"{e.date:%d %b %Y} - {e.place}").add_to(m)
-    folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"],
-                  icon=folium.Icon(color="blue", icon="map-marker", prefix="fa")).add_to(m)
-    st.caption("Click anywhere in Maharashtra to check that place.")
-    res = st_folium(m, height=560, use_container_width=True, returned_objects=["last_clicked"], key="map")
+    for e in landslides().itertuples():
+        folium.CircleMarker([e.lat, e.lon], radius=4, color="#8b0000", fill=True,
+                            tooltip=f"{e.date:%d %b %Y} - {e.place}").add_to(m)
+    folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"]).add_to(m)
+    st.caption("Red dots = past landslides. Click anywhere in Maharashtra to check that place.")
+    res = st_folium(m, height=550, use_container_width=True, returned_objects=["last_clicked"], key="map")
     click = (res or {}).get("last_clicked")
     if click and click != st.session_state.get("last_click"):
         st.session_state.last_click = click
         if in_mh(click["lat"], click["lng"]):
             st.session_state.loc = dict(name=f"Map point {click['lat']:.3f}, {click['lng']:.3f}", lat=click["lat"], lon=click["lng"])
             st.rerun()
-    if grid is not None:
-        top = (grid.groupby("district").agg(level_idx=("level_idx", "max"), rain=("rain_3d", "max"))
-               .sort_values(["level_idx", "rain"], ascending=False).head(10).reset_index())
-        top["level"] = top.level_idx.map(dict(enumerate(LEVELS)))
-        st.markdown("**Districts with the highest level in the next 3 days**")
-        st.dataframe(top[["district", "level", "rain"]].rename(columns={"rain": "max rain next 3 days (mm)"}).round(0)
-                     .style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else "",
-                                subset=["level"]), hide_index=True, width="stretch")
 
 with t4:
     info = M["info"]
