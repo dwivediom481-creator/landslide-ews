@@ -690,7 +690,7 @@ with t4:
                 f"<th>Normal monsoon days flagged</th></tr>{rows}</table>"
                 f"<div style='margin-top:8px'>Rainfall threshold (5%): <b>E = {info['ed'][0]:.0f} × D^{info['ed'][1]:.2f}</b></div></div>",
                 unsafe_allow_html=True)
-    st.subheader("Landslides 2021-2025: what a model trained only up to 2020 would have said")
+    st.subheader("Landslides 2021-2025")
     st.dataframe(M["backtest"].style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else ""),
                  hide_index=True, width="stretch")
     st.subheader("All past landslides")
