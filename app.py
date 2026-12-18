@@ -625,30 +625,37 @@ def worst_ahead(df, day, n=3):
 def message_card(text, level, key, note=""):
     st.markdown(f"<div class='msg' style='--c:{COLORS[level]}'>"
                 + (f"<span class='note'>{note}</span>" if note else "") + f"{text}</div>", unsafe_allow_html=True)
-    st.link_button("📲 Send on WhatsApp", "https://wa.me/?text=" + quote(text), type="primary", key=key)
+    pr = prefs() if "user" in st.session_state else {}
+    phone = "".join(ch for ch in pr.get("phone", "") if ch.isdigit())
+    a, b = st.columns(2)
+    with a:
+        st.link_button("📲 Send on WhatsApp", "https://wa.me/?text=" + quote(text), type="primary", key=key,
+                       width="stretch")
+    if phone:
+        with b:
+            st.link_button(f"📲 Send to {pr.get('contact') or phone}", f"https://wa.me/{phone}?text=" + quote(text),
+                           key=key + "_c", width="stretch")
 
 
 @st.cache_data(ttl=3 * 3600, show_spinner=False)
-def live_warnings(_M, day):
+def live_warnings(_M, day, places):
     rows = []
-    for name, lat, lon in WATCH:
+    for name, lat, lon in places:
         try:
             df, s = assess(_M, lat, lon, rain_now(lat, lon))
         except Exception:
             continue
         w = worst_ahead(df, pd.Timestamp(day))
-        text = (f"⚠️ LANDSLIDE {w.level.upper()} WARNING - {name}\n"
-                f"Expected: {w.name:%A %d %b %Y}\n"
-                f"Reason: {'; '.join(reasons(w, s))}.\n"
-                f"What to do: {ACTIONS[w.level]}")
-        rows.append(dict(place=name, level=w.level, level_idx=int(w.level_idx), date=w.name,
-                         rain_3d=float(w.r3), chance=float(w.p_trigger), text=text))
+        rows.append(dict(place=name, lat=lat, lon=lon, level=w.level, level_idx=int(w.level_idx), date=w.name,
+                         rain_3d=float(w.r3), chance=float(w.p_trigger), facts=rain_facts(w, s)))
     return pd.DataFrame(rows)
 
 
 def live_warnings_panel(M):
-    with st.spinner("Checking 15 landslide-prone places for warnings ..."):
-        lw = live_warnings(M, str(date.today()))
+    mine = tuple((p["name"], p["lat"], p["lon"]) for p in prefs().get("places", []))
+    places = mine + tuple(w for w in WATCH if w[0] not in {m[0] for m in mine})
+    with st.spinner(f"Checking {len(places)} landslide-prone places for warnings ..."):
+        lw = live_warnings(M, str(date.today()), places)
     if lw.empty:
         return
     hot = lw[lw.level_idx >= 2].sort_values(["level_idx", "chance"], ascending=False)
@@ -658,13 +665,19 @@ def live_warnings_panel(M):
                     f"for the next 3 days</div>{', '.join(hot.place)}</div>", unsafe_allow_html=True)
         with st.expander("Open the warnings and send them on WhatsApp", expanded=True):
             for i, r in enumerate(hot.itertuples()):
-                message_card(r.text, r.level, key=f"lw{i}", note=f"Automatic warning · {r.level}")
+                try:
+                    safe = nearest_safe(safe_places(r.lat, r.lon))
+                except Exception:
+                    safe = {}
+                message_card(build_warning(r.place, r.level, r.date, r.facts, safe), r.level, key=f"lw{i}",
+                             note=f"Automatic warning · {r.level} · {lang()}")
     else:
-        st.markdown("<div class='card'>✅ <b>No landslide threat</b> expected in the next 3 days at the 15 watched "
+        st.markdown(f"<div class='card'>✅ <b>No landslide threat</b> expected in the next 3 days at the {len(places)} watched "
                     "landslide-prone places. Warnings appear here automatically when the forecast changes.</div>",
                     unsafe_allow_html=True)
     with st.expander("Status of watched places"):
         t = lw[["place", "level", "date", "rain_3d", "chance"]].copy()
+        t["place"] = [("⭐ " if p in {m[0] for m in mine} else "") + p for p in t.place]
         t["date"] = t.date.dt.strftime("%a %d %b")
         t["chance"] = (t.chance * 100).round(0)
         st.dataframe(t.rename(columns={"rain_3d": "3-day rain (mm)", "chance": "trigger chance (%)"}).round(0)
@@ -861,7 +874,358 @@ def prediction_page():
 
 
 
-# ============================================================== main page
+
+# ============================================================== languages
+LANGS = ["English", "मराठी (Marathi)", "हिंदी (Hindi)"]
+TR = {
+    "English": dict(
+        levels={l: l.upper() for l in LEVELS},
+        head="⚠️ LANDSLIDE {L} WARNING - {place}", when="Expected: {d}", why="Reason", todo="What to do",
+        actions=ACTIONS, safe="Nearest safe places", km="km",
+        help="Emergency: 112 · Disaster control room: 1077 · Ambulance: 108",
+        r_rain="{a:.0f} mm rain in 3 days, {b:.0f} mm in 15 days",
+        r_p="rain trigger chance {p:.0f}% (learned from past Maharashtra landslides)",
+        r_ed="rain is {x:.1f}x the landslide rainfall threshold",
+        r_s="{s} slope susceptibility (slope {a:.0f}°, relief {r:.0f} m)", susc=["low", "moderate", "high"],
+        r_move="cracks / ground movement reported",
+        kinds=dict(shelter="Shelter", hospital="Hospital", police="Police", fire="Fire station"),
+        types=dict(school="School (relief camp)", college="College (relief camp)", community_centre="Community hall",
+                   townhall="Gram panchayat / town hall", assembly_point="Assembly point", shelter="Shelter",
+                   hospital="Hospital", clinic="Health centre", police="Police station", fire_station="Fire station")),
+    "मराठी (Marathi)": dict(
+        levels={"Green": "हिरवा", "Yellow": "पिवळा", "Orange": "नारिंगी", "Red": "लाल"},
+        head="⚠️ दरड कोसळण्याचा {L} इशारा - {place}", when="अपेक्षित दिवस: {d}", why="कारण", todo="काय करावे",
+        actions={"Green": "धोका नाही. हवामानावर लक्ष ठेवा.",
+                 "Yellow": "सावध रहा. उतारांवर भेगा, फुगलेली जमीन किंवा गढूळ पाणी दिसते का ते पाहा. गटारे साफ ठेवा.",
+                 "Orange": "स्थलांतरासाठी तयार रहा. घाट रस्त्यांवर प्रवास टाळा. आपत्कालीन साहित्य तयार ठेवा.",
+                 "Red": "तीव्र उताराखाली राहणाऱ्या लोकांनी लगेच सुरक्षित ठिकाणी जावे. घाट रस्ते बंद करा. "
+                        "तालुका नियंत्रण कक्षाला कळवा."},
+        safe="जवळची सुरक्षित ठिकाणे", km="किमी",
+        help="आपत्कालीन: 112 · आपत्ती नियंत्रण कक्ष: 1077 · रुग्णवाहिका: 108",
+        r_rain="गेल्या 3 दिवसांत {a:.0f} मिमी पाऊस, 15 दिवसांत {b:.0f} मिमी",
+        r_p="पावसामुळे दरड कोसळण्याची शक्यता {p:.0f}%",
+        r_ed="पाऊस धोक्याच्या पातळीच्या {x:.1f} पट",
+        r_s="डोंगर उताराचा धोका {s} (उतार {a:.0f}°)", susc=["कमी", "मध्यम", "जास्त"],
+        r_move="जमिनीला भेगा / हालचाल नोंदवली",
+        kinds=dict(shelter="निवारा", hospital="रुग्णालय", police="पोलीस", fire="अग्निशमन केंद्र"),
+        types=dict(school="शाळा (मदत केंद्र)", college="महाविद्यालय (मदत केंद्र)", community_centre="समाज मंदिर / सभागृह",
+                   townhall="ग्रामपंचायत / नगर भवन", assembly_point="एकत्र येण्याचे ठिकाण", shelter="निवारा",
+                   hospital="रुग्णालय", clinic="आरोग्य केंद्र", police="पोलीस ठाणे", fire_station="अग्निशमन केंद्र")),
+    "हिंदी (Hindi)": dict(
+        levels={"Green": "हरा", "Yellow": "पीला", "Orange": "नारंगी", "Red": "लाल"},
+        head="⚠️ भूस्खलन {L} चेतावनी - {place}", when="संभावित दिन: {d}", why="कारण", todo="क्या करें",
+        actions={"Green": "कोई खतरा नहीं। मौसम पर नज़र रखें।",
+                 "Yellow": "सतर्क रहें। ढलानों पर दरारें, उभरी ज़मीन या मटमैला पानी देखें। नालियाँ साफ रखें।",
+                 "Orange": "जगह छोड़ने के लिए तैयार रहें। घाट रास्तों पर यात्रा न करें। आपातकालीन सामान तैयार रखें।",
+                 "Red": "खड़ी ढलान के नीचे रहने वाले लोग तुरंत सुरक्षित जगह जाएँ। घाट रास्ते बंद करें। "
+                        "तालुका नियंत्रण कक्ष को सूचित करें।"},
+        safe="नज़दीकी सुरक्षित स्थान", km="किमी",
+        help="आपातकाल: 112 · आपदा नियंत्रण कक्ष: 1077 · एम्बुलेंस: 108",
+        r_rain="पिछले 3 दिनों में {a:.0f} मिमी बारिश, 15 दिनों में {b:.0f} मिमी",
+        r_p="बारिश से भूस्खलन की संभावना {p:.0f}%",
+        r_ed="बारिश खतरे की सीमा से {x:.1f} गुना",
+        r_s="ढलान का खतरा {s} (ढलान {a:.0f}°)", susc=["कम", "मध्यम", "अधिक"],
+        r_move="ज़मीन में दरारें / हलचल की सूचना",
+        kinds=dict(shelter="आश्रय", hospital="अस्पताल", police="पुलिस", fire="फायर स्टेशन"),
+        types=dict(school="स्कूल (राहत शिविर)", college="कॉलेज (राहत शिविर)", community_centre="सामुदायिक भवन",
+                   townhall="ग्राम पंचायत / नगर भवन", assembly_point="एकत्रित होने का स्थान", shelter="आश्रय",
+                   hospital="अस्पताल", clinic="स्वास्थ्य केंद्र", police="पुलिस थाना", fire_station="फायर स्टेशन")),
+}
+
+
+def lang():
+    return st.session_state.get("lang", "English")
+
+
+def rain_facts(row, s, movement=False):
+    return dict(r3=float(row.r3), r15=float(row.r15), p=float(row.p_trigger), ed=float(row.ed_ratio),
+                susc=int(s.level), slope=float(s.slope_mean), relief=float(s.relief), move=bool(movement))
+
+
+def reason_lines(f, lg):
+    T = TR[lg]
+    out = [T["r_rain"].format(a=f["r3"], b=f["r15"]), T["r_p"].format(p=f["p"] * 100)]
+    if f["ed"] >= 1:
+        out.append(T["r_ed"].format(x=f["ed"]))
+    out.append(T["r_s"].format(s=T["susc"][f["susc"]], a=f["slope"], r=f["relief"]))
+    if f["move"]:
+        out.append(T["r_move"])
+    return out
+
+
+def directions(lat, lon):
+    return f"https://www.google.com/maps/dir/?api=1&destination={lat:.5f},{lon:.5f}&travelmode=walking"
+
+
+def build_warning(place, level, day, facts, safe=None, lg=None):
+    lg = lg or lang()
+    T = TR[lg]
+    d = f"{pd.Timestamp(day):%A %d %b %Y}" if lg == "English" else f"{pd.Timestamp(day):%d/%m/%Y}"
+    lines = [T["head"].format(L=T["levels"][level], place=place), T["when"].format(d=d),
+             f"{T['why']}: {'; '.join(reason_lines(facts, lg))}.", f"{T['todo']}: {T['actions'][level]}"]
+    if safe:
+        lines.append(f"\n📍 {T['safe']}:")
+        for k in ("shelter", "hospital", "police"):
+            if k in safe:
+                r = safe[k]
+                lines.append(f"• {T['kinds'][k]}: {place_name(r, lg)} ({r['km']:.1f} {T['km']}) "
+                             f"https://maps.google.com/?q={r['lat']:.5f},{r['lon']:.5f}")
+    lines.append(f"\n☎️ {T['help']}")
+    return "\n".join(lines)
+
+
+# ============================================================== safe places (OpenStreetMap)
+OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
+
+
+def overpass(q):
+    key = CACHE / ("osm_" + hashlib.md5(q.encode()).hexdigest())
+    if key.exists() and time.time() - key.stat().st_mtime < 14 * 86400:
+        return json.loads(key.read_bytes())
+    for url in OVERPASS * 2:
+        try:
+            r = requests.post(url, data={"data": q}, timeout=60,
+                              headers={"User-Agent": "maharashtra-landslide-ews/1.0 (student project)"})
+            if r.status_code == 200 and r.text.lstrip().startswith("{"):
+                key.write_bytes(r.content)
+                return r.json()
+        except requests.RequestException:
+            pass
+        time.sleep(2)
+    if key.exists():
+        return json.loads(key.read_bytes())
+    raise RuntimeError("OpenStreetMap server is busy. Try again in a minute.")
+
+
+def km_between(lat, lon, lats, lons):
+    p = np.radians
+    a = np.sin(p(lats - lat) / 2) ** 2 + np.cos(p(lat)) * np.cos(p(lats)) * np.sin(p(lons - lon) / 2) ** 2
+    return 6371 * 2 * np.arcsin(np.sqrt(a))
+
+
+def _kind(t):
+    a, e, h = t.get("amenity", ""), t.get("emergency", ""), t.get("healthcare", "")
+    if a in ("hospital",) or h == "hospital":
+        return "hospital", "hospital"
+    if a in ("clinic", "doctors") or h in ("centre", "clinic"):
+        return "hospital", "clinic"
+    if a == "police":
+        return "police", "police"
+    if a == "fire_station":
+        return "fire", "fire_station"
+    if e == "assembly_point":
+        return "shelter", "assembly_point"
+    if a == "shelter" or t.get("social_facility") == "shelter":
+        if t.get("shelter_type") in ("public_transport", "picnic_shelter", "lean_to", "weather_shelter", "sun_shelter"):
+            return None, None
+        return "shelter", "shelter"
+    if a in ("community_centre", "townhall", "school", "college"):
+        return "shelter", a
+    return None, None
+
+
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def safe_places(lat, lon):
+    """Shelters / relief camps, hospitals, police and fire stations around a place, checked for steep ground."""
+    rows = []
+    for radius in (6000, 20000):
+        sel = ('amenity~"^(hospital|clinic|doctors|police|fire_station|shelter|community_centre|townhall|school|college)$"',
+               'emergency="assembly_point"', 'social_facility="shelter"', 'healthcare~"^(hospital|centre|clinic)$"')
+        body = "".join(f'nwr[{s}](around:{radius},{lat:.5f},{lon:.5f});' for s in sel)
+        js = overpass(f"[out:json][timeout:50];({body});out center tags 600;")
+        rows = []
+        for e in js.get("elements", []):
+            t = e.get("tags", {})
+            kind, typ = _kind(t)
+            la, lo = e.get("lat", e.get("center", {}).get("lat")), e.get("lon", e.get("center", {}).get("lon"))
+            if kind and la is not None:
+                rows.append(dict(kind=kind, type=typ, name=t.get("name:en") or t.get("name") or "",
+                                 name_mr=t.get("name:mr") or t.get("name") or "", name_hi=t.get("name:hi") or t.get("name") or "",
+                                 phone=t.get("phone") or t.get("contact:phone") or "", lat=la, lon=lo))
+        got = {r["kind"] for r in rows}
+        if {"shelter", "hospital", "police"} <= got:
+            break
+    df = pd.DataFrame(rows, columns=["kind", "type", "name", "name_mr", "name_hi", "phone", "lat", "lon"])
+    if df.empty:
+        return df
+    df["km"] = km_between(lat, lon, df.lat.values, df.lon.values)
+    df = df.sort_values("km").drop_duplicates(["kind", "name", "type"]).groupby("kind").head(25).reset_index(drop=True)
+    df["slope"], df["safe_ground"] = np.nan, True
+    check = df[df.kind.isin(["shelter", "hospital"])].groupby("kind").head(12).index
+    try:
+        t = terrain(df.loc[check, "lat"], df.loc[check, "lon"])
+        df.loc[check, "slope"] = t.slope_centre.values.round(0)
+        df.loc[check, "safe_ground"] = ((t.slope_centre < 15) & (t.slope_mean < 20)).values
+    except Exception:
+        pass
+    return df.sort_values(["kind", "km"]).reset_index(drop=True)
+
+
+def place_name(r, lg=None):
+    lg = lg or lang()
+    n = r.get("name_mr") if lg.startswith("मराठी") else r.get("name_hi") if lg.startswith("हिंदी") else r.get("name")
+    return n or TR[lg]["types"].get(r["type"], r["type"])
+
+
+def nearest_safe(sp):
+    if sp is None or sp.empty:
+        return {}
+    out = {}
+    for k in ("shelter", "hospital", "police", "fire"):
+        d = sp[sp.kind == k]
+        if len(d):
+            ok = d[d.safe_ground]
+            out[k] = (ok if len(ok) else d).iloc[0].to_dict()
+    return out
+
+
+ICONS = dict(shelter=("green", "home"), hospital=("red", "plus-sign"), police=("darkblue", "flag"),
+             fire=("orange", "fire"))
+
+
+def evacuation_tab(loc, sp, level):
+    T = TR[lang()]
+    if sp is None:
+        st.warning("Could not reach OpenStreetMap right now, so safe places can't be shown. Try again in a minute.")
+        return
+    best = nearest_safe(sp)
+    st.markdown(f"<div class='card'><b>Where to go from {loc['name']}</b><br>Nearest shelter or relief camp on flat "
+                "ground, hospital, police and fire station (OpenStreetMap). Distances are straight-line; "
+                "the button opens walking directions from your phone's location.</div>", unsafe_allow_html=True)
+    cols = st.columns(4)
+    for c, k in zip(cols, ("shelter", "hospital", "police", "fire")):
+        with c:
+            if k in best:
+                r = best[k]
+                flag = "" if r["safe_ground"] else "<br><span style='color:#d62020'>⚠️ on sloping ground</span>"
+                st.markdown(f"<div class='card' style='min-height:150px'><div style='font-size:1.6rem'>"
+                            f"{dict(shelter='🏫', hospital='🏥', police='🚓', fire='🚒')[k]}</div>"
+                            f"<b>{T['kinds'][k]}</b><br>{place_name(r)}<br><span style='color:#7c3aed'>"
+                            f"{T['types'].get(r['type'], '')}</span><br><b>{r['km']:.1f} km</b>"
+                            + (f" · ☎️ {r['phone']}" if r["phone"] else "") + f"{flag}</div>", unsafe_allow_html=True)
+                st.link_button("🧭 Directions", directions(r["lat"], r["lon"]), width="stretch")
+            else:
+                st.markdown(f"<div class='card' style='min-height:150px'><b>{T['kinds'][k]}</b><br>"
+                            "None mapped within 20 km</div>", unsafe_allow_html=True)
+    m = folium.Map(location=[loc["lat"], loc["lon"]], zoom_start=13, tiles="OpenStreetMap")
+    folium.Circle([loc["lat"], loc["lon"]], radius=500, color=COLORS[level], fill=True, fill_opacity=0.15,
+                  tooltip="500 m around the selected place").add_to(m)
+    folium.Marker([loc["lat"], loc["lon"]], tooltip=loc["name"],
+                  icon=folium.Icon(color="black", icon="warning-sign")).add_to(m)
+    for k, (colr, icon) in ICONS.items():
+        fg = folium.FeatureGroup(name=T["kinds"][k])
+        for r in sp[sp.kind == k].head(15).to_dict("records"):
+            folium.Marker([r["lat"], r["lon"]], icon=folium.Icon(color=colr, icon=icon),
+                          tooltip=f"{place_name(r)} · {r['km']:.1f} km",
+                          popup=folium.Popup(f"<b>{place_name(r)}</b><br>{T['types'].get(r['type'], '')}<br>"
+                                             f"{r['km']:.1f} km<br><a href='{directions(r['lat'], r['lon'])}' "
+                                             f"target='_blank'>Directions</a>", max_width=250)).add_to(fg)
+        fg.add_to(m)
+    for k in ("shelter", "hospital"):
+        if k in best:
+            folium.PolyLine([[loc["lat"], loc["lon"]], [best[k]["lat"], best[k]["lon"]]], color="#7c3aed",
+                            weight=3, dash_array="6").add_to(m)
+    folium.LayerControl(collapsed=False).add_to(m)
+    st_folium(m, height=480, use_container_width=True, returned_objects=[], key="evac_map")
+    t = sp[["kind", "type", "name", "km", "slope", "safe_ground", "phone"]].copy()
+    t["kind"] = t.kind.map(T["kinds"])
+    t["type"] = t.type.map(lambda v: T["types"].get(v, v))
+    t["name"] = [place_name(r) for r in sp.to_dict("records")]
+    with st.expander("All mapped safe places nearby"):
+        st.dataframe(t.rename(columns={"kind": "what", "km": "distance (km)", "slope": "slope (°)",
+                                       "safe_ground": "flat ground"}).round(1), hide_index=True, width="stretch")
+    st.markdown("<div class='card'>☎️ <b>Emergency numbers</b>: 112 (all emergencies) · 1077 (district disaster "
+                "control room) · 1070 (state control room) · 108 (ambulance) · 101 (fire)</div>", unsafe_allow_html=True)
+
+
+# user settings
+PREFS_FILE = Path("prefs.json")
+
+
+def prefs():
+    try:
+        return json.loads(PREFS_FILE.read_text()).get(st.session_state.user, {})
+    except Exception:
+        return {}
+
+
+def save_prefs(**kw):
+    try:
+        allp = json.loads(PREFS_FILE.read_text())
+    except Exception:
+        allp = {}
+    allp.setdefault(st.session_state.user, {}).update(kw)
+    PREFS_FILE.write_text(json.dumps(allp, ensure_ascii=False))
+
+
+#  safety guide page
+GUIDE = {
+    "English": [("🔍 Warning signs", ["New cracks in the ground, walls or roads", "Tilting trees, poles or fences",
+                                      "Water suddenly turning muddy or springs appearing on a slope",
+                                      "Rumbling sound, small rocks falling", "Doors and windows suddenly jamming"]),
+                ("🎒 Before the monsoon", ["Know your nearest shelter and the safe route to it (see Evacuation tab)",
+                                           "Keep an emergency kit: torch, phone charger/power bank, medicines, "
+                                           "documents in a plastic bag, dry food, water",
+                                           "Clear drains above and around the house",
+                                           "Save numbers: 112, 1077 and your gram panchayat / talathi"]),
+                ("🏃 During heavy rain / a landslide", ["On Orange or Red: move away from steep slopes and stream "
+                                                        "channels, especially at night", "Move sideways, away from the "
+                                                        "path of the slide, never down the valley",
+                                                        "Do not drive on ghat roads", "Help children, elderly and "
+                                                        "disabled people move first"]),
+                ("🩹 After", ["Stay away from the slide area - more slides can follow", "Check for injured or trapped "
+                              "people and call 112", "Report cracks or damaged roads to the taluka control room",
+                              "Return home only when officials say it is safe"])],
+    "मराठी (Marathi)": [("🔍 धोक्याची लक्षणे", ["जमीन, भिंती किंवा रस्त्यांना नवीन भेगा", "झाडे, खांब किंवा कुंपण कलणे",
+                                              "पाणी अचानक गढूळ होणे किंवा उतारावर नवीन झरे दिसणे",
+                                              "गडगडाटाचा आवाज, लहान दगड पडणे", "दारे-खिडक्या अचानक अडकणे"]),
+                       ("🎒 पावसाळ्यापूर्वी", ["जवळचा निवारा आणि तिथे जाण्याचा सुरक्षित रस्ता माहित करून घ्या",
+                                            "आपत्कालीन पिशवी: टॉर्च, चार्जर/पॉवर बँक, औषधे, प्लास्टिक पिशवीत कागदपत्रे, "
+                                            "सुका खाऊ, पाणी", "घराच्या वर व आजूबाजूची गटारे साफ करा",
+                                            "नंबर जतन करा: 112, 1077 आणि ग्रामपंचायत / तलाठी"]),
+                       ("🏃 मुसळधार पाऊस / दरड कोसळताना", ["नारिंगी किंवा लाल इशाऱ्यावर तीव्र उतार आणि ओढ्यांपासून दूर जा, "
+                                                         "विशेषतः रात्री", "दरडीच्या मार्गातून बाजूला जा, दरीकडे खाली नको",
+                                                         "घाट रस्त्यांवर प्रवास करू नका",
+                                                         "मुले, वृद्ध आणि दिव्यांगांना आधी सुरक्षित हलवा"]),
+                       ("🩹 नंतर", ["दरड कोसळलेल्या भागापासून दूर रहा - पुन्हा दरड कोसळू शकते",
+                                   "जखमी किंवा अडकलेले लोक आहेत का पाहा व 112 वर कॉल करा",
+                                   "भेगा किंवा खराब रस्ते तालुका नियंत्रण कक्षाला कळवा",
+                                   "अधिकाऱ्यांनी सांगितल्यावरच घरी परत या"])],
+    "हिंदी (Hindi)": [("🔍 खतरे के संकेत", ["ज़मीन, दीवारों या सड़कों में नई दरारें", "पेड़, खंभे या बाड़ का झुकना",
+                                          "पानी का अचानक मटमैला होना या ढलान पर नए झरने", "गड़गड़ाहट, छोटे पत्थर गिरना",
+                                          "दरवाज़े-खिड़कियाँ अचानक अटकना"]),
+                     ("🎒 मानसून से पहले", ["नज़दीकी आश्रय और वहाँ जाने का सुरक्षित रास्ता जान लें",
+                                          "आपातकालीन बैग: टॉर्च, चार्जर/पावर बैंक, दवाइयाँ, प्लास्टिक में दस्तावेज़, "
+                                          "सूखा खाना, पानी", "घर के ऊपर और आसपास की नालियाँ साफ करें",
+                                          "नंबर सेव करें: 112, 1077 और ग्राम पंचायत / पटवारी"]),
+                     ("🏃 भारी बारिश / भूस्खलन के दौरान", ["नारंगी या लाल चेतावनी पर खड़ी ढलान और नालों से दूर जाएँ, "
+                                                        "खासकर रात में", "मलबे के रास्ते से बगल की ओर हटें, घाटी में नीचे नहीं",
+                                                        "घाट रास्तों पर गाड़ी न चलाएँ",
+                                                        "बच्चों, बुज़ुर्गों और दिव्यांगों को पहले सुरक्षित पहुँचाएँ"]),
+                     ("🩹 बाद में", ["भूस्खलन वाले इलाके से दूर रहें - फिर से भूस्खलन हो सकता है",
+                                    "घायल या फँसे लोगों को देखें और 112 पर कॉल करें",
+                                    "दरारें या टूटी सड़कें तालुका नियंत्रण कक्ष को बताएँ",
+                                    "अधिकारियों के कहने पर ही घर लौटें"])],
+}
+
+
+def guide_page():
+    st.markdown("<div class='hero'><h1>🛟 Landslide Safety Guide</h1>"
+                "<p>What to look for and what to do - in English, मराठी and हिंदी</p></div>", unsafe_allow_html=True)
+    lg = st.radio("Language", LANGS, index=LANGS.index(lang()), horizontal=True, key="guide_lang")
+    cols = st.columns(2)
+    for i, (title, items) in enumerate(GUIDE[lg]):
+        with cols[i % 2]:
+            st.markdown(f"<div class='card' style='min-height:230px'><h4 style='margin:0 0 6px'>{title}</h4><ul>"
+                        + "".join(f"<li>{x}</li>" for x in items) + "</ul></div>", unsafe_allow_html=True)
+    text = "\n\n".join(f"{t}\n" + "\n".join(f"• {x}" for x in items) for t, items in GUIDE[lg])
+    message_card(text + "\n\n☎️ " + TR[lg]["help"], "Yellow", key="guide_msg", note="Share this guide")
+    st.markdown("<div class='card'>☎️ <b>Emergency numbers</b>: 112 · 1077 (district) · 1070 (state) · 108 (ambulance) · "
+                "101 (fire)</div>", unsafe_allow_html=True)
+
+
+#  main page
 def home_page():
     st.markdown("<div class='hero'><h1>⛰️ Maharashtra Landslide Early Warning</h1>"
                 "<p>Live rainfall + 16-day forecast + terrain, with models learned from past Maharashtra landslides</p></div>",
@@ -903,6 +1267,20 @@ def home_page():
                     st.error("Outside Maharashtra.")
         else:
             st.caption("Open the Map tab and click a place.")
+        mine = prefs().get("places", [])
+        if mine:
+            names = [p["name"] for p in mine]
+            pick = st.selectbox("⭐ My places", ["(choose)"] + names)
+            if pick != "(choose)" and st.button("Go to this place"):
+                st.session_state.loc = dict(mine[names.index(pick)])
+        cur = st.session_state.loc
+        if cur["name"] in [p["name"] for p in mine]:
+            if st.button("☆ Remove from my places"):
+                save_prefs(places=[p for p in mine if p["name"] != cur["name"]])
+                st.rerun()
+        elif st.button("⭐ Save this place", help="Saved places are checked for warnings automatically"):
+            save_prefs(places=mine + [dict(name=cur["name"], lat=cur["lat"], lon=cur["lon"])])
+            st.rerun()
         st.divider()
         movement = st.checkbox("Cracks / ground movement reported here", help="Raises the level by one step.")
         replay_day = None
@@ -928,7 +1306,12 @@ def home_page():
         st.error(str(e))
         st.stop()
 
-    t1, t2, t3, t4 = st.tabs(["🚦 Risk", "🌧️ Rainfall", "🗺️ Map", "📚 Accuracy & past landslides"])
+    try:
+        with st.spinner("Finding shelters and hospitals nearby (OpenStreetMap) ..."):
+            sp = safe_places(round(loc["lat"], 4), round(loc["lon"], 4))
+    except Exception:
+        sp = None
+    t1, t5, t2, t3, t4 = st.tabs(["🚦 Risk", "🏃 Evacuation", "🌧️ Rainfall", "🗺️ Map", "📚 Accuracy & past landslides"])
 
     with t1:
         today = pd.Timestamp(replay_day) if replay_day else pd.Timestamp(date.today())
@@ -965,11 +1348,20 @@ def home_page():
             tooltip=["date:T", "rain_mm:Q", "level:N", alt.Tooltip("p_trigger:Q", format=".0%")])
         st.altair_chart(chart_style(chart.properties(height=260, title="Last 3 weeks and coming days (faded = forecast)")),
                         width="stretch")
+        best = nearest_safe(sp)
+        if best:
+            st.markdown("<div class='card'><b>🏃 Where to go</b> &nbsp; " + " &nbsp;·&nbsp; ".join(
+                f"{dict(shelter='🏫', hospital='🏥', police='🚓', fire='🚒')[k]} {place_name(r)} <b>{r['km']:.1f} km</b>"
+                for k, r in best.items() if k != "fire") + " &nbsp; (details in the Evacuation tab)</div>",
+                unsafe_allow_html=True)
+        text = build_warning(loc["name"], worst.level, worst.name, rain_facts(worst, s, movement), best)
         if worst.level_idx >= 2:
-            text = (f"LANDSLIDE {worst.level.upper()} ALERT - {loc['name']} - {worst.name:%d %b %Y}\n"
-                    f"Reason: {'; '.join(reasons(worst, s))}.\nWhat to do: {ACTIONS[worst.level]}")
             message_card(text, worst.level, key="loc_msg",
-                         note="Replay of a past date" if replay_day else "Generated automatically from today's forecast")
+                         note=("Replay of a past date" if replay_day else "Generated automatically from today's forecast")
+                         + f" · {lang()}")
+        else:
+            with st.expander("Message for this place (no warning needed now)"):
+                message_card(text, worst.level, key="loc_msg", note=lang())
 
     with t2:
         if replay_day:
@@ -1044,18 +1436,39 @@ def home_page():
             st.cache_data.clear()
             st.rerun()
 
+    with t5:
+        evacuation_tab(loc, sp, worst.level)
 
-# ============================================================== pages
+
+#  pages
 if "user" not in st.session_state:
     login_page()
     st.stop()
 
 with st.sidebar:
     st.markdown(f"👤 Logged in as **{st.session_state.user}**")
-    if st.button("Log out"):
-        del st.session_state["user"]
+    pr = prefs()
+    if "lang" not in st.session_state:
+        st.session_state.lang = pr.get("lang", "English")
+    lg = st.selectbox("🗣️ Warning language", LANGS, index=LANGS.index(st.session_state.lang))
+    if lg != st.session_state.lang:
+        st.session_state.lang = lg
+        save_prefs(lang=lg)
         st.rerun()
+    with st.expander("📲 WhatsApp contact"):
+        cn = st.text_input("Name", pr.get("contact", ""), placeholder="e.g. Sarpanch / family group")
+        ph = st.text_input("Number with country code", pr.get("phone", ""), placeholder="919876543210")
+        if st.button("Save contact"):
+            save_prefs(contact=cn, phone="".join(ch for ch in ph if ch.isdigit()))
+            st.rerun()
+        st.caption("Adds a second button that opens WhatsApp straight to this number.")
+    if st.button("Log out"):
+        for k in ("user", "lang"):
+            st.session_state.pop(k, None)
+        st.rerun()
+    st.divider()
 
 nav = st.navigation([st.Page(home_page, title="Live warning", icon="🚦", default=True),
-                     st.Page(prediction_page, title="2027 Prediction", icon="🔮")])
+                     st.Page(prediction_page, title="2027 Prediction", icon="🔮"),
+                     st.Page(guide_page, title="Safety guide", icon="🛟")])
 nav.run()
