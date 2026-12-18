@@ -1420,7 +1420,7 @@ def home_page():
         c.metric(f"Susceptibility AUC ({info['susc'][0]})", f"{info['susc'][1][info['susc'][0]]:.2f}")
         rows = "".join(f"<tr><td><b style='color:{COLORS[l]}'>{l}</b></td><td>{info['caught'][l]:.0f}%</td>"
                        f"<td>{info['flagged'][l]:.0f}%</td></tr>" for l in LEVELS[1:])
-        st.markdown(f"<div class='card'>Final models use <b>all {info['n_train']} landslide days ({info.get('years', '')})</b> "
+        st.markdown(f"<div class='card'> Models use <b>all {info['n_train']} landslide days ({info.get('years', '')})</b> "
                     f"and {info['n_days']:,} normal days. Rain levels are set so few normal monsoon days are flagged:"
                     f"<table style='margin-top:8px;width:100%'><tr><th>Rain level</th><th>Past landslide days caught</th>"
                     f"<th>Normal monsoon days flagged</th></tr>{rows}</table>"
@@ -1461,7 +1461,7 @@ with st.sidebar:
         if st.button("Save contact"):
             save_prefs(contact=cn, phone="".join(ch for ch in ph if ch.isdigit()))
             st.rerun()
-        st.caption("Adds a second button that opens WhatsApp straight to this number.")
+        st.caption("WhatsApp straight to this number.")
     if st.button("Log out"):
         for k in ("user", "lang"):
             st.session_state.pop(k, None)
