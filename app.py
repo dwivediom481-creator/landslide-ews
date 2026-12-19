@@ -1444,8 +1444,6 @@ def home_page():
                                             "f1": "F1 %", "tp": "Landslide days warned", "fn": "Landslide days missed",
                                             "fp": "False alarms", "tn": "Normal days, no warning"}).round(1),
                          hide_index=True, width="stretch")
-            st.caption(f"Leave-one-year-out predictions on {info['n_days']:,} labelled April-November days, "
-                       f"{info['n_train']} of them landslide days. Accuracy looks high only because landslide days are rare.")
         st.subheader("Landslides 2021-2025")
         st.dataframe(M["backtest"].style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else ""),
                      hide_index=True, width="stretch")
