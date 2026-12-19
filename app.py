@@ -275,7 +275,16 @@ def fit_rain(t):
     pos = p_cv[t.label.values == 1]
     neg = p_cv[(t.label.values == 0) & t.index.month.isin([6, 7, 8, 9])]
     cut = [float(np.quantile(neg, q)) for q in (0.85, 0.95, 0.99)]      # 15 % / 5 % / 1 % of monsoon days
-    return model, cut, dict(cv_auc=float(roc_auc_score(t.label, p_cv)),
+    lab = t.label.values
+    metrics = {}
+    for l, c in zip(LEVELS[1:], cut):                                  # warning at this level or higher
+        pred = p_cv >= c
+        tp, fp = int((pred & (lab == 1)).sum()), int((pred & (lab == 0)).sum())
+        fn, tn = int((~pred & (lab == 1)).sum()), int((~pred & (lab == 0)).sum())
+        prec, rec = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
+        metrics[l] = dict(accuracy=(tp + tn) / len(lab) * 100, precision=prec * 100, recall=rec * 100,
+                          f1=(2 * prec * rec / (prec + rec) * 100) if prec + rec else 0.0, tp=tp, fp=fp, fn=fn, tn=tn)
+    return model, cut, dict(cv_auc=float(roc_auc_score(t.label, p_cv)), metrics=metrics,
                             caught={l: float((pos >= c).mean() * 100) for l, c in zip(LEVELS[1:], cut)},
                             flagged={l: float((neg >= c).mean() * 100) for l, c in zip(LEVELS[1:], cut)})
 
@@ -357,7 +366,7 @@ def train(log, bar):
     log(f"Final rain model on all years: AUC {info['cv_auc']:.2f} (leave-one-year-out). "
         f"Susceptibility: {best}, AUC {aucs[best]:.2f}")
     M = dict(rain_model=rain_model, rain_cut=rain_cut, susc_model=susc_model, susc_cut=susc_cut, info=info,
-             backtest=pd.DataFrame(bt), version=3)
+             backtest=pd.DataFrame(bt), version=4)
     joblib.dump(M, MODEL_FILE)
     return M
 
@@ -611,7 +620,7 @@ def require_models():
             st.rerun()
         st.stop()
     M = joblib.load(MODEL_FILE)
-    if M.get("version") != 3:
+    if M.get("version") != 4:
         MODEL_FILE.unlink()
         st.rerun()
     return M
@@ -1139,7 +1148,7 @@ def evacuation_tab(loc, sp, level):
                 "control room) · 1070 (state control room) · 108 (ambulance) · 101 (fire)</div>", unsafe_allow_html=True)
 
 
-# user settings
+# ============================================================== user settings
 PREFS_FILE = Path("prefs.json")
 
 
@@ -1159,7 +1168,7 @@ def save_prefs(**kw):
     PREFS_FILE.write_text(json.dumps(allp, ensure_ascii=False))
 
 
-#  safety guide page
+# ============================================================== safety guide page
 GUIDE = {
     "English": [("🔍 Warning signs", ["New cracks in the ground, walls or roads", "Tilting trees, poles or fences",
                                       "Water suddenly turning muddy or springs appearing on a slope",
@@ -1225,7 +1234,7 @@ def guide_page():
                 "101 (fire)</div>", unsafe_allow_html=True)
 
 
-#  main page
+# ============================================================== main page
 def home_page():
     st.markdown("<div class='hero'><h1>⛰️ Maharashtra Landslide Early Warning</h1>"
                 "<p>Live rainfall + 16-day forecast + terrain, with models learned from past Maharashtra landslides</p></div>",
@@ -1420,12 +1429,23 @@ def home_page():
         c.metric(f"Susceptibility AUC ({info['susc'][0]})", f"{info['susc'][1][info['susc'][0]]:.2f}")
         rows = "".join(f"<tr><td><b style='color:{COLORS[l]}'>{l}</b></td><td>{info['caught'][l]:.0f}%</td>"
                        f"<td>{info['flagged'][l]:.0f}%</td></tr>" for l in LEVELS[1:])
-        st.markdown(f"<div class='card'> Models use <b>all {info['n_train']} landslide days ({info.get('years', '')})</b> "
-                    f"and {info['n_days']:,} normal days. Rain levels are set so few normal monsoon days are flagged:"
+        st.markdown(f"<div class='card'>"
                     f"<table style='margin-top:8px;width:100%'><tr><th>Rain level</th><th>Past landslide days caught</th>"
                     f"<th>Normal monsoon days flagged</th></tr>{rows}</table>"
                     f"<div style='margin-top:8px'>Rainfall threshold (5%): <b>E = {info['ed'][0]:.0f} × D^{info['ed'][1]:.2f}</b></div></div>",
                     unsafe_allow_html=True)
+        if info.get("metrics"):
+            mt = pd.DataFrame(info["metrics"]).T
+            mt.index.name = "Warning at"
+            mt = mt.reset_index()
+            mt["Warning at"] = mt["Warning at"] + " or higher"
+            st.subheader("Accuracy, precision, recall and F1")
+            st.dataframe(mt.rename(columns={"accuracy": "Accuracy %", "precision": "Precision %", "recall": "Recall %",
+                                            "f1": "F1 %", "tp": "Landslide days warned", "fn": "Landslide days missed",
+                                            "fp": "False alarms", "tn": "Normal days, no warning"}).round(1),
+                         hide_index=True, width="stretch")
+            st.caption(f"Leave-one-year-out predictions on {info['n_days']:,} labelled April-November days, "
+                       f"{info['n_train']} of them landslide days. Accuracy looks high only because landslide days are rare.")
         st.subheader("Landslides 2021-2025")
         st.dataframe(M["backtest"].style.map(lambda v: f"background-color:{COLORS[v]};color:white" if v in COLORS else ""),
                      hide_index=True, width="stretch")
@@ -1440,7 +1460,7 @@ def home_page():
         evacuation_tab(loc, sp, worst.level)
 
 
-#  pages
+# ============================================================== pages
 if "user" not in st.session_state:
     login_page()
     st.stop()
@@ -1461,7 +1481,6 @@ with st.sidebar:
         if st.button("Save contact"):
             save_prefs(contact=cn, phone="".join(ch for ch in ph if ch.isdigit()))
             st.rerun()
-        st.caption("WhatsApp straight to this number.")
     if st.button("Log out"):
         for k in ("user", "lang"):
             st.session_state.pop(k, None)
